@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Conclave</title>
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <div class="deck">
+      <header class="deck-header">
+        <div class="workspace-meta">
+          <div class="workspace-title-row">
+            <span id="status-dot" class="status-dot is-idle" aria-hidden="true"></span>
+            <h1 id="workspace-title" class="workspace-title">Conclave</h1>
+          </div>
+          <div id="workspace-sub" class="workspace-sub">正在讀取目前工作區…</div>
+        </div>
+        <button
+          id="refresh-btn"
+          type="button"
+          class="icon-btn"
+          title="重新偵測動態、調度與額度"
+          aria-label="重新整理"
+        >
+          <svg
+            class="icon-refresh"
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <path d="M21 3v6h-6" />
+          </svg>
+        </button>
+      </header>
+
+      <nav class="tab-bar" role="tablist" aria-label="Conclave 分頁">
+        <button
+          type="button"
+          role="tab"
+          class="tab-btn is-active"
+          data-tab="overview"
+          aria-selected="true"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+          </svg>
+          <span>總覽</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="tab-btn"
+          data-tab="routing"
+          aria-selected="false"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
+          </svg>
+          <span>調度</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="tab-btn"
+          data-tab="quota"
+          aria-selected="false"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 20V10" />
+            <path d="M18 20V4" />
+            <path d="M6 20v-4" />
+          </svg>
+          <span>額度</span>
+        </button>
+      </nav>
+
+      <main id="panel-main" class="deck-body">
+        <section id="tab-overview" class="tab-panel" role="tabpanel"></section>
+        <section id="tab-routing" class="tab-panel is-hidden" role="tabpanel"></section>
+        <section id="tab-quota" class="tab-panel is-hidden" role="tabpanel"></section>
+      </main>
+    </div>
+    <script type="module" src="./panel.js"></script>
+  </body>
+</html>

@@ -1,0 +1,7 @@
+interface:
+  display_name: "Conclave Swarm"
+  short_description: "Save or resume a local Conclave project handoff"
+  default_prompt: "Use $swarm to inspect my project handoff and resume the unfinished task."
+
+policy:
+  allow_implicit_invocation: false

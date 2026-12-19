@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>conclave-kit</title>
+<style>
+:root{--bg:#faf8f4;--card:#fff;--ink:#2b211c;--mut:#8a7f77;--line:#e8e2da;--act:#2b211c;--amber:#d98a1b}
+@media(prefers-color-scheme:dark){:root{--bg:#1d1814;--card:#262019;--ink:#f6f2ec;--mut:#a89d94;--line:#3a322b;--act:#f6f2ec}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink)}
+header{display:flex;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg)}
+h1{font-size:16px;margin:0;flex:1}.dot{width:8px;height:8px;border-radius:50%;background:var(--mut);display:inline-block;margin-right:6px}.dot.on{background:#3a9d5d}
+main{display:grid;grid-template-columns:260px 1fr;gap:16px;padding:16px;max-width:1100px;margin:auto}
+@media(max-width:700px){main{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+.m{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}.m:last-child{border:0}
+.m b{flex:1}.m small{color:var(--mut)}.st-live::before{content:"●";color:#3a9d5d;margin-right:4px}.st-killed{opacity:.45}
+.post{padding:8px 0;border-bottom:1px solid var(--line)}.post small{color:var(--mut)}.post.done{border-left:3px solid var(--act);padding-left:8px}
+.post .t{white-space:pre-wrap;word-break:break-word}.blocked{color:var(--amber);font-weight:600}
+#posts{max-height:60vh;overflow:auto}
+form{display:flex;gap:8px;margin-top:10px}input,select,button{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+input{flex:1;min-width:0}button{background:var(--act);color:var(--bg);border:0;cursor:pointer}button.g{background:none;color:var(--ink);border:1px solid var(--line)}
+nav{display:flex;gap:4px}nav button{background:none;color:var(--mut);border:1px solid var(--line)}nav button.on{background:var(--act);color:var(--bg)}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--mut);font-weight:600}
+.tag{font-size:11px;padding:1px 6px;border-radius:99px;border:1px solid var(--line);white-space:nowrap}.tag.global{background:#2b6cb0;color:#fff;border:0}.tag.proj{background:var(--amber);color:#fff;border:0}
+.v-healthy{color:#3a9d5d}.v-noisy,.v-under-triggered{color:var(--amber)}.v-broken{color:#d33}.v-never-fired,.v-unknown{color:var(--mut)}
+code,pre{font:12px ui-monospace,monospace;word-break:break-all}pre{white-space:pre-wrap;max-height:50vh;overflow:auto;background:var(--bg);padding:8px;border-radius:8px}
+a.l{color:inherit;text-decoration:underline dotted;cursor:pointer}#tools{display:none;max-width:1100px;margin:16px auto;padding:0 16px}
+h2{font-size:13px;color:var(--mut);margin:0 0 6px;font-weight:600}
+</style></head><body>
+<header><h1 id="title">conclave-kit</h1><nav><button id="tb" class="on">看板</button><button id="tt">Skill / MCP</button></nav><span><span class="dot" id="dot"></span><span id="conn">連線中</span></span></header>
+<div id="tools"><div class="card"><h2>範圍：<input id="proj" style="width:60%" placeholder="專案路徑（空白＝本專案）"> <button id="rf">重新整理</button></h2><div id="inv"></div></div><div id="doc" class="card" style="margin-top:12px;display:none"></div></div>
+<main id="board">
+<aside>
+ <div class="card"><h2>成員</h2><div id="members"></div></div>
+ <div class="card" style="margin-top:12px"><h2>開一隊</h2>
+  <form id="upf" style="flex-direction:column"><select id="team"></select><input id="goal" placeholder="這次的目標" required><button>開始</button></form></div>
+</aside>
+<section class="card"><h2>看板</h2><div id="posts"></div>
+ <form id="pf"><input id="text" placeholder="@pm 要說的話（開頭 @名字 會叫醒他）" required><button>送出</button></form></section>
+</main>
+<script>
+const hash=new URLSearchParams(location.hash.slice(1));
+if(hash.get("token"))localStorage.swarmToken=hash.get("token");
+const token=localStorage.swarmToken||"";
+const api=(p,o={})=>fetch(p,{...o,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"}}).then(async r=>{const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j});
+const $=id=>document.getElementById(id),esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const ROLE={pm:"PM",architect:"架構師",implementer:"工程師",reviewer:"審查員",tester:"測試員"};
+function render(s){
+ $("title").textContent=s.title||"conclave-kit";
+ $("members").innerHTML=Object.entries(s.members||{}).map(([n,m])=>
+  `<div class="m st-${esc(m.state)}"><b>${esc(n)}<br><small>${esc(ROLE[m.role]||m.role)} · ${esc(m.agent)}${m.model?" "+esc(m.model):""}</small></b>${n!=="pm"&&m.state!=="killed"?`<button class="g" data-k="${esc(n)}">停</button>`:""}</div>`).join("")||"<small>還沒有成員</small>";
+ const box=$("posts"),atEnd=box.scrollHeight-box.scrollTop-box.clientHeight<60;
+ box.innerHTML=(s.posts||[]).map(p=>{const blocked=/\[blocked\]/.test(p.text);
+  return `<div class="post ${p.done?"done":""}"><small>#${p.seq} ${esc(p.from)}${(p.to||[]).length?" → "+p.to.map(esc).join(", "):""}</small><div class="t ${blocked?"blocked":""}">${esc(p.text)}</div></div>`}).join("");
+ if(atEnd)box.scrollTop=box.scrollHeight;
+}
+document.addEventListener("click",e=>{const k=e.target.dataset?.k;if(k&&confirm("停掉 "+k+"？"))api("/api/kill",{method:"POST",body:JSON.stringify({name:k})}).catch(x=>alert(x.message))});
+$("pf").onsubmit=e=>{e.preventDefault();api("/api/post",{method:"POST",body:JSON.stringify({text:$("text").value})}).then(()=>$("text").value="").catch(x=>alert(x.message))};
+$("upf").onsubmit=e=>{e.preventDefault();api("/api/up",{method:"POST",body:JSON.stringify({team:$("team").value,goal:$("goal").value})}).then(()=>$("goal").value="").catch(x=>alert(x.message))};
+api("/api/teams").then(t=>$("team").innerHTML=t.map(x=>`<option>${esc(x)}</option>`).join("")).catch(()=>{});
+api("/api/state").then(render).catch(x=>$("conn").textContent=x.message);
+function live(){const es=new EventSource("/api/events?token="+encodeURIComponent(token));
+ es.addEventListener("state",e=>{render(JSON.parse(e.data));$("dot").className="dot on";$("conn").textContent="即時"});
+ es.onerror=()=>{$("dot").className="dot";$("conn").textContent="重連中";es.close();setTimeout(live,3000)}}
+const SC={user:["全域","global"],plugin:["全域（外掛）","global"],settings:["全域","global"],project:["僅此專案","proj"],local:["僅此專案・本機","proj"]};
+const sc=s=>{const[t,c]=SC[s]||[s,""];return `<span class="tag ${c}">${t}</span>`};
+const q=()=>"project="+encodeURIComponent($("proj").value);
+async function tools(){
+ $("inv").innerHTML="<small>讀取中…</small>";
+ const[inv,ob]=await Promise.all([api("/api/inventory?"+q()),api("/api/observe?"+q())]);
+ const O=Object.fromEntries(ob.skills.map(r=>[r.name,r])),M=Object.fromEntries(ob.mcp.map(r=>[r.server,r]));
+ const V={healthy:"有在用、正常","never-fired":"從未叫用","under-triggered":"該觸發卻沒觸發",noisy:"叫用後常出錯",broken:"壞了",unknown:"—"};
+ const file=p=>`<a class="l" data-doc="${esc(p)}"><code>${esc(p.replace(/^\/Users\/[^/]+/,"~"))}</code></a>`;
+ $("inv").innerHTML=`<small>專案：<code>${esc(inv.project)}</code></small>
+ <h2 style="margin-top:12px">MCP 伺服器（${inv.mcp.length}）</h2><table><tr><th>名稱<th>範圍<th>連線<th>設定檔<th>實際使用</tr>`+inv.mcp.map(m=>{const o=M[m.name]||M[m.name.replace(/\W/g,"_")];
+  return `<tr><td><b>${esc(m.name)}</b>${m.disabled_here?" <span class=tag>此專案已停用</span>":""}<br><button class="g" data-t="mcp" data-n="${esc(m.name)}" data-on="${m.disabled_here?1:0}">${m.disabled_here?"啟用":"對此專案停用"}</button><td>${sc(m.scope)}<td><code>${esc(m.type)} ${esc(m.target)}</code><td>${file(m.path)}<br><small>${esc(m.note)}</small><td>${o?`${o.calls} 次、錯 ${o.errors}（${Object.entries(o.tools).sort((a,b)=>b[1]-a[1]).slice(0,3).map(x=>x.join("×")).join("、")}）`:"<small>"+ob.days+" 天內沒用過</small>"}</tr>`}).join("")+`</table>
+ <h2 style="margin-top:16px">Skill / 指令（${inv.skills.length}）　<small>觀察區間 ${ob.days} 天</small></h2><table><tr><th>名稱<th>範圍<th>宣稱（描述）<th>實際觀察<th>檔案</tr>`+inv.skills.map(s=>{const o=O[s.name];
+  return `<tr><td><b>${esc(s.name)}</b>${s.enabled?"":" <span class=tag>外掛停用</span>"}${s.denied_here?" <span class=tag>此專案已封鎖</span>":""}${s.scope==="plugin"?`<br><button class="g" data-t="plugin" data-n="${esc(s.plugin_key)}" data-on="${s.enabled?0:1}">${s.enabled?"停用整個外掛（全域）":"啟用外掛"}</button>`:s.origin==="commands"?"":`<br><button class="g" data-t="skill" data-n="${esc(s.name)}" data-on="${s.denied_here?1:0}">${s.denied_here?"解除封鎖":"對此專案封鎖"}</button>`}<td>${sc(s.scope)}<br><small>${esc(s.origin)}</small><td><small>${esc(s.description||"—")}</small>
+  <td>${o?`<b class="v-${o.verdict}">${V[o.verdict]}</b><br><small>${esc(o.why)}${o.uses?`<br>最近 ${esc(o.last.slice(0,10))}，${o.projects.length} 個專案`:""}${o.missed_samples.length?`<br>沒觸發的例子：「${o.missed_samples.map(esc).join("」「")}」`:""}${o.broken_refs.length?`<br>壞引用：${o.broken_refs.map(esc).join(", ")}`:""}</small>`:"<small>（指令不追蹤）</small>"}<td>${file(s.path)}</tr>`}).join("")+`</table><p><small>${esc(ob.note)}</small></p>`;
+}
+$("tb").onclick=()=>{$("board").style.display="";$("tools").style.display="none";$("tb").className="on";$("tt").className=""};
+$("tt").onclick=()=>{$("board").style.display="none";$("tools").style.display="block";$("tt").className="on";$("tb").className="";tools().catch(x=>$("inv").textContent=x.message)};
+$("rf").onclick=()=>tools().catch(x=>$("inv").textContent=x.message);
+document.addEventListener("click",e=>{const b=e.target.closest("[data-t]");if(!b)return;
+ if(b.dataset.t==="plugin"&&!confirm("這會影響所有專案，確定？"))return;
+ api("/api/toggle",{method:"POST",body:JSON.stringify({kind:b.dataset.t,name:b.dataset.n,on:b.dataset.on==="1",project:$("proj").value})}).then(()=>tools()).catch(x=>alert(x.message))});
+document.addEventListener("click",e=>{const p=e.target.closest("[data-doc]")?.dataset.doc;if(!p)return;
+ api("/api/doc?"+q()+"&path="+encodeURIComponent(p)).then(r=>{const d=$("doc");d.style.display="block";d.innerHTML=`<h2>${esc(p)}</h2><pre>${esc(r.text)}</pre>`;d.scrollIntoView()}).catch(x=>alert(x.message))});
+live();
+</script></body></html>

@@ -1,0 +1,164 @@
+import contextlib
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE))
+import installer as ins  # noqa: E402
+
+sys.path.pop(0)
+
+
+class Installer(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        env = patch.dict(os.environ, HOME=str(self.home))
+        env.start()
+        self.addCleanup(env.stop)
+        self.cli = self.home / ".local/bin/swarm"
+        self.skill = self.home / ".agents/skills/swarm"
+        self.rule = self.home / ins.RULES[0]
+
+    def call(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ins.main(argv)
+        return out.getvalue()
+
+    def test_preview(self):
+        self.call("install", "--global", "--dry-run")
+        self.call("install", "--status")
+        self.assertFalse(list(self.home.iterdir()))
+
+    def test_modes(self):
+        self.call("install", "--cli-only")
+        self.assertTrue(self.cli.is_symlink())
+        route = self.home / ".local/bin/agent-route"
+        self.assertEqual(route.resolve(), ins.ROOT / "swarm/agent-route")
+        self.assertFalse(self.skill.exists())
+        self.call("install")
+        self.assertTrue(self.skill.is_symlink())
+        self.assertFalse(self.rule.exists())
+        self.call("install", "--global")
+        self.assertEqual(self.call("install", "--status").count("enabled"), 3)
+        self.assertIn("無需變更", self.call("install", "--global"))
+        self.call("uninstall", "--global")
+        self.assertFalse(self.rule.exists())
+        self.assertTrue(self.skill.is_symlink())
+        self.call("uninstall")
+        self.assertFalse(self.cli.is_symlink())
+        self.assertFalse(self.skill.is_symlink())
+        self.assertIn("無需變更", self.call("uninstall"))
+
+    def test_hooks(self):
+        import json
+        claude = self.home / ".claude/settings.json"
+        claude.parent.mkdir(parents=True)
+        mine = {"hooks": [{"type": "command", "command": "other-tool"}]}
+        claude.write_text(json.dumps({"model": "x", "hooks": {"UserPromptSubmit": [mine]}}))
+        gemini = self.home / ".gemini/settings.json"
+        gemini.parent.mkdir()
+        gemini.write_text(json.dumps({"hooks": {"BeforeAgent": [{"hooks": [
+            {"type": "command", "command": "/opt/bin/agent-route hook gemini"}]}]}}))
+        self.call("install", "--hooks", "--dry-run")
+        self.assertEqual(len(json.loads(claude.read_text())["hooks"]["UserPromptSubmit"]), 1)
+        self.call("install", "--hooks")
+        doc = json.loads(claude.read_text())
+        entries = doc["hooks"]["UserPromptSubmit"]
+        self.assertEqual(doc["model"], "x")
+        self.assertEqual(entries[0], mine)  # existing hooks keep their place
+        self.assertTrue(entries[1]["hooks"][0]["command"].endswith("/.local/bin/agent-route hook claude"))
+        self.assertTrue(self.cli.is_symlink())
+        # Gemini already had its own agent-route hook; Codex has no config folder.
+        self.assertEqual(len(json.loads(gemini.read_text())["hooks"]["BeforeAgent"]), 1)
+        self.assertFalse((self.home / ".codex").exists())
+        status = self.call("install", "--status")
+        self.assertIn(".claude/settings.json hook enabled managed", status)
+        self.assertIn(".codex/hooks.json skip", status)
+        self.assertIn("無需變更", self.call("install", "--hooks"))
+        self.assertTrue(list(self.home.glob(".config/conclave-kit/installer/backup-*/claude-settings.json")))
+        self.call("install", "--global")
+        self.call("uninstall", "--hooks")
+        self.assertEqual(json.loads(claude.read_text())["hooks"]["UserPromptSubmit"], [mine])
+        self.assertTrue(self.cli.is_symlink())  # --hooks leaves links and rules
+        self.assertTrue(self.rule.exists())
+        self.call("install", "--hooks")
+        self.call("uninstall")
+        self.assertEqual(json.loads(claude.read_text())["hooks"]["UserPromptSubmit"], [mine])
+        self.assertEqual(len(json.loads(gemini.read_text())["hooks"]["BeforeAgent"]), 1)
+
+    def test_bad_settings_untouched(self):
+        bad = self.home / ".claude/settings.json"
+        bad.parent.mkdir(parents=True)
+        bad.write_text("{not json")
+        with self.assertRaises(SystemExit):
+            self.call("install", "--hooks")
+        self.assertEqual(bad.read_text(), "{not json")
+
+    def test_existing_rules_and_link(self):
+        self.cli.parent.mkdir(parents=True)
+        self.cli.symlink_to(HERE / "swarm")
+        self.rule.parent.mkdir()
+        original = b"<!-- agent-route:start -->\r\ncustom"
+        self.rule.write_bytes(original)
+        self.rule.chmod(0o600)
+        self.call("install", "--global")
+        self.assertEqual(self.rule.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(
+            next(
+                self.home.glob(".config/conclave-kit/installer/backup-*/AGENTS.md")
+            ).read_bytes(),
+            original,
+        )
+        self.rule.write_bytes(self.rule.read_bytes() + b"\nnew rule")
+        self.call("uninstall")
+        self.assertTrue(self.cli.is_symlink())
+        self.assertEqual(self.rule.read_bytes(), original + b"\nnew rule")
+
+    def test_conflict(self):
+        self.skill.mkdir(parents=True)
+        with self.assertRaises(SystemExit):
+            self.call("install", "--global")
+        self.assertFalse(self.cli.exists())
+        self.assertTrue(self.skill.is_dir())
+
+    def test_modified_rule(self):
+        self.call("install", "--global")
+        self.rule.write_text(self.rule.read_text().replace("Conclave", "changed"))
+        with self.assertRaises(SystemExit):
+            self.call("uninstall")
+        self.assertTrue(self.cli.exists())
+        self.assertIn("changed", self.rule.read_text())
+
+    def test_rollback(self):
+        original = ins.atomic
+
+        def fail(path, data):
+            if path.name == "CLAUDE.md":
+                raise PermissionError("test")
+            original(path, data)
+
+        with (
+            patch.object(ins, "atomic", side_effect=fail),
+            self.assertRaises(SystemExit),
+        ):
+            self.call("install", "--global")
+        self.assertFalse(self.rule.exists())
+        self.assertFalse(self.cli.is_symlink())
+
+    def test_setup(self):
+        for cmd in [
+            [str(HERE.parent / "setup"), "install"],
+            [str(self.cli), "install", "--status"],
+            [str(self.cli), "uninstall"],
+        ]:
+            subprocess.run(cmd, check=True, capture_output=True, cwd=self.home)
+        self.assertFalse(self.cli.is_symlink())

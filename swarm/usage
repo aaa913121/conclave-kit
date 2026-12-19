@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""swarm/usage — 讀本機 Claude、Codex、agy（Antigravity CLI）的訂閱用量，輸出統一格式。
+
+用法：
+  swarm/usage            人看的一行一個 provider
+  swarm/usage --json     {"at":epoch,"providers":[{"id","name","status","windows":[{"label","pct","resets_at","level"}],"note"}]}
+  swarm/usage --refresh-agy   （內部用）在背景跑 agy usage 更新快取
+
+pct = 已用百分比 0–100；resets_at = epoch 秒或 null；
+level 依 pct：ok <60、warn <80、critical <95、其餘 depleted（面板直接拿來上色）。
+讀不到就 status=unavailable，不編數字。不讀、不印、不存任何 token／key。
+2 秒內回來：前景只跑一次最多 1.2 秒的 Codex 查詢，agy 的慢查詢放背景。
+重置時間已過、之後又沒有新資料的 window，pct 記 0、resets_at null，note 會註明。
+
+資料來源（2026-12-16 在本機實測；方法參考 ClaudeBar 的 docs/providers，只借鏡做法）：
+
+Claude（Claude Code 2.1.347）
+  - 狀態列 JSON 帶 rate_limits.five_hour／seven_day 的 used_percentage 和 resets_at（epoch 或 ISO）。
+    swarm/statusline-tap 每次狀態列更新時存到 ~/.config/conclave-kit/claude-usage.json。
+    指定 Claude 終端機時優先讀該終端機的快照，以免其他成員覆蓋 PM 的用量。
+    未指定時也讀 ~/.claude/rate_limits_cache.json，取較新的一份。
+  - 只在 Claude Code 有在跑、狀態列有更新時才新；note 寫資料時間。
+  - 沒用 ClaudeBar 的 api.anthropic.com/api/oauth/usage：那要讀 Claude Code 的 OAuth token，
+    違反「不碰 token」；`claude /usage` 要開完整 session（會觸發 hooks），太重。
+
+Codex（codex-cli 0.177.x）
+  - 主要：`codex -s read-only -a never app-server` 走 JSON-RPC（initialize → initialized →
+    account/rateLimits/read），伺服器即時回 primary（300 分＝5 小時）／secondary（10080＝週）的
+    usedPercent、resetsAt、planType。實測約 0.6 秒、不花額度、token 由 codex 自己處理。
+    結果快取在 ~/.cache/conclave-kit/codex_usage.json，60 秒內直接用快取；查詢限時 1.2 秒。
+  - 備援：~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl 裡 token_count 事件的 rate_limits
+    （同樣欄位，snake_case），只在有用 Codex 時更新。兩者取時間較新的。可用 CODEX_HOME 改目錄。
+
+agy（~/.local/bin/agy）
+  - `agy usage --json`（ClaudeBar 的 CLI 模式；比 `agy -p /usage` 不會開對話）回傳
+    command.data.groups[].buckets[]（window=5h/weekly、remaining_fraction 0–1、reset_time ISO、
+    可能 disabled）。不花 token，但約 2.5–3 秒，所以只在背景跑：最新快取超過 5 分鐘就 detached
+    執行 `swarm/usage --refresh-agy`，寫 ~/.cache/conclave-kit/agy_usage.json（有 lock，5 分鐘內不重跑），
+    這次先回舊資料。失敗時改試 `agy -p /usage --output-format json`。
+  - 也讀別的工具寫的同格式快取：~/.claude/agy_usage_cache.json、~/.codex/usage-footer/antigravity.json，
+    取最新。
+  - pct = 100 × (1 − remaining_fraction)；disabled 或沒有 remaining_fraction 的 bucket 略過（不當 0%）。
+    label 例：「Gemini 5 小時」「Claude/GPT 週」。
+  - 沒用 ClaudeBar 的 App 模式（從 language_server 程序參數讀 csrf token 打本機 port）和 Cloud 模式
+    （讀 Keychain 的 OAuth token）：都要碰 token。
+"""
+import fcntl
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime
+from itertools import islice
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("CONCLAVE_CONFIG") or HOME / ".config" / "conclave-kit")
+CODEX_HOME = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
+AGY = HOME / ".local/bin/agy"
+OWN_DIR = HOME / ".cache/conclave-kit"
+OWN_AGY = OWN_DIR / "agy_usage.json"
+OWN_CODEX = OWN_DIR / "codex_usage.json"
+AGY_CACHES = [OWN_AGY, HOME / ".claude/agy_usage_cache.json", CODEX_HOME / "usage-footer/antigravity.json"]
+CLAUDE_CACHES = [CONFIG / "claude-usage.json", HOME / ".claude/rate_limits_cache.json"]
+CHILDREN = []  # process groups started here, killed on the way out if a worker ran out of time
+AGY_STALE = 300
+CODEX_FRESH = 60
+CODEX_RPC_TIMEOUT = 1.2
+TOTAL_BUDGET = float(os.environ.get("CONCLAVE_USAGE_BUDGET") or 1.8)  # the whole run, caches and log scans included
+WINDOW_LABEL = {300: "5 小時", 1440: "1 天", 10080: "週"}
+GROUP_LABEL = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude/GPT"}
+
+
+# ---------- helpers ----------
+
+def ago(ts, now):
+    s = max(0, int(now - ts))
+    if s < 90:
+        return "剛剛"
+    if s < 5400:
+        return f"{s // 60} 分鐘前"
+    if s < 172800:
+        return f"{s // 3600} 小時前"
+    return f"{s // 86400} 天前"
+
+
+def level(pct):
+    return "ok" if pct < 60 else "warn" if pct < 80 else "critical" if pct < 95 else "depleted"
+
+
+def to_epoch(v):
+    if v is None or v == "":
+        return None
+    if isinstance(v, (int, float)):
+        return int(v) if v > 0 else None
+    try:
+        return int(datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp())
+    except (ValueError, TypeError):
+        return None
+
+
+def window(label, used, resets, now, flags):
+    """One window, or None when used is unreadable. A reset time in the past means the window restarted."""
+    try:
+        pct = max(0, min(100, round(float(used))))
+    except (TypeError, ValueError):
+        return None
+    resets = to_epoch(resets)
+    if resets and resets <= now:
+        pct, resets = 0, None
+        flags.add("reset")
+    return {"label": label, "pct": pct, "resets_at": resets, "level": level(pct)}
+
+
+def provider(pid, name, windows, note, flags):
+    windows = [w for w in windows if w]
+    if not windows:
+        return unavailable(pid, name, note + "，但裡面沒有可讀的用量")
+    if "reset" in flags:
+        note += "；有 window 已過重置時間、之後沒新資料，記 0"
+    return {"id": pid, "name": name, "status": "ok", "windows": windows, "note": note}
+
+
+def unavailable(pid, name, note):
+    return {"id": pid, "name": name, "status": "unavailable", "windows": [], "note": note}
+
+
+MAX_READ = 2_000_000  # a cache file bigger than this is not a usage cache: skip it
+
+
+def read_json(path):
+    try:
+        st = path.stat()
+        if st.st_size > MAX_READ:
+            return None, 0
+        return json.loads(path.read_text(encoding="utf-8")), st.st_mtime
+    except (OSError, ValueError):
+        return None, 0
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(f.name, path)
+
+
+# ---------- Claude ----------
+
+def claude(now):
+    name = "Claude"
+    term = os.environ.get("CONCLAVE_CLAUDE_TERMINAL", os.environ.get("HC_TERMINAL_ID", ""))
+    scoped = CONFIG / "claude-usage" / f"{term}.json" if re.fullmatch(r"[A-Za-z0-9_-]+", term) else None
+    # A panel explicitly targeting a PM must not silently display another terminal's snapshot.
+    required = bool(os.environ.get("CONCLAVE_CLAUDE_TERMINAL"))
+    if required and not scoped:
+        return unavailable("claude", name, "無法辨識 PM 終端機")
+    best = (None, 0, None)
+    for path in ([scoped] if scoped and (required or scoped.is_file()) else CLAUDE_CACHES):
+        data, mtime = read_json(path)
+        if isinstance(data, dict) and isinstance(data.get("rate_limits"), dict):
+            at = data.get("at") if isinstance(data.get("at"), (int, float)) else mtime
+            if at > best[1]:
+                best = (data["rate_limits"], at, path)
+    rl, at, source = best
+    if not rl:
+        if required:
+            return unavailable("claude", name, "尚未收到 PM 狀態列用量")
+        return unavailable("claude", name, "還沒有狀態列資料：Claude Code 需 2.1.x 以上、狀態列接上 swarm/statusline-tap，且跑過一回合")
+    flags = set()
+    ws = []
+    for key, label in (("five_hour", "5 小時"), ("seven_day", "週")):
+        b = rl.get(key)
+        if not isinstance(b, dict):
+            continue
+        ws.append(window(label, b.get("used_percentage"), b.get("resets_at") or b.get("reset_at"), now, flags))
+    label = "PM 狀態列" if required else "本機終端狀態列" if source == scoped else "Claude Code 共用狀態列"
+    return provider("claude", name, ws, f"{label}（{ago(at, now)}）", flags)
+
+
+# ---------- Codex ----------
+
+def codex_rpc():
+    """Ask a read-only codex app-server for the live rate limits. Returns rateLimits dict or None."""
+    try:
+        OWN_DIR.mkdir(parents=True, exist_ok=True)
+        p = subprocess.Popen(["codex", "-s", "read-only", "-a", "never", "app-server"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             cwd=str(OWN_DIR), start_new_session=True)
+    except OSError:
+        return None
+    CHILDREN.append(p.pid)
+    try:
+        msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": {"clientInfo": {"name": "conclave-usage", "version": "1"}}},
+                {"jsonrpc": "2.0", "method": "initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"}]
+        p.stdin.write(b"".join(json.dumps(m).encode() + b"\n" for m in msgs))
+        p.stdin.flush()
+        deadline, buf = time.monotonic() + CODEX_RPC_TIMEOUT, b""
+        fd = p.stdout.fileno()
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([fd], [], [], max(0, deadline - time.monotonic()))
+            if not r:
+                break
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("id") == 2:
+                    rl = (o.get("result") or {}).get("rateLimits")
+                    return rl if isinstance(rl, dict) else None
+        return None
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=0.3)
+        except Exception:
+            pass
+
+
+def norm_rpc(rl):
+    out = {"plan_type": rl.get("planType")}
+    for key in ("primary", "secondary"):
+        b = rl.get(key)
+        if isinstance(b, dict):
+            out[key] = {"used_percent": b.get("usedPercent"), "window_minutes": b.get("windowDurationMins"),
+                        "resets_at": b.get("resetsAt")}
+    return out
+
+
+def tail_lines(path, size=262144):
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        end = f.tell()
+        f.seek(max(0, end - size))
+        return f.read().decode("utf-8", "replace").splitlines()
+
+
+def codex_from_sessions():
+    root = CODEX_HOME / "sessions"
+    if not root.is_dir():
+        return None
+    # Bounded work: at most 2 years x 2 months x 7 days of folders and 1000 names per day are listed, and the newest 8
+    # files are picked by NAME (rollout-<timestamp>-…), so only those 8 are ever stat-ed / read.
+    files = []
+    for year in sorted((p for p in root.iterdir() if p.is_dir()), reverse=True)[:2]:
+        for month in sorted((p for p in year.iterdir() if p.is_dir()), reverse=True)[:2]:
+            for day in sorted((p for p in month.iterdir() if p.is_dir()), reverse=True)[:7]:
+                names = [p for p in islice(day.glob("rollout-*.jsonl"), 1000)]
+                files.extend(sorted(names, key=lambda p: p.name, reverse=True)[:8])
+                if len(files) >= 8:
+                    break
+            if len(files) >= 8:
+                break
+        if len(files) >= 8:
+            break
+    files.sort(key=lambda p: p.name, reverse=True)
+    best = None
+    for path in files[:8]:
+        try:
+            if best and path.stat().st_mtime < best[0]:
+                break
+            lines = tail_lines(path)
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if '"rate_limits"' not in line:
+                continue
+            try:
+                ev = json.loads(line)
+                rl = (ev.get("payload") or {}).get("rate_limits")
+                ts = to_epoch(ev.get("timestamp")) or path.stat().st_mtime
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(rl, dict) and (rl.get("primary") or rl.get("secondary")):
+                if not best or ts > best[0]:
+                    best = (ts, rl)
+                break
+    return best
+
+
+def codex(now):
+    name = "Codex"
+    cached, _ = read_json(OWN_CODEX)
+    live = None
+    if isinstance(cached, dict) and now - cached.get("at", 0) < CODEX_FRESH:
+        live = (cached["at"], cached.get("rate_limits") or {}, "Codex app-server")
+    else:
+        rl = codex_rpc()
+        if rl:
+            live = (now, norm_rpc(rl), "Codex app-server")
+            try:
+                write_json(OWN_CODEX, {"at": now, "rate_limits": live[1]})
+            except OSError:
+                pass
+        elif isinstance(cached, dict) and cached.get("rate_limits"):
+            live = (cached.get("at", 0), cached["rate_limits"], "Codex app-server（查詢失敗，用上次結果）")
+    logged = codex_from_sessions() if CODEX_HOME.is_dir() else None
+    candidates = [c for c in (live, logged and (logged[0], logged[1], "Codex 對話紀錄")) if c]
+    if not candidates:
+        return unavailable("codex", name, "app-server 查不到額度（沒裝或沒登入 Codex？），對話紀錄裡也沒有")
+    at, rl, src = max(candidates, key=lambda c: c[0])
+    flags, ws = set(), []
+    for key in ("primary", "secondary"):
+        b = rl.get(key) or {}
+        minutes = b.get("window_minutes")
+        label = WINDOW_LABEL.get(minutes, f"{minutes} 分鐘" if minutes else key)
+        ws.append(window(label, b.get("used_percent"), b.get("resets_at"), now, flags))
+    note = f"{src}（{ago(at, now)}）"
+    if rl.get("plan_type"):
+        note += f"，方案 {rl['plan_type']}"
+    return provider("codex", name, ws, note, flags)
+
+
+# ---------- agy ----------
+
+def agy_newest():
+    best = (None, 0)
+    for path in AGY_CACHES:
+        data, mtime = read_json(path)
+        if isinstance(data, dict) and isinstance(data.get("groups"), list) and mtime > best[1]:
+            best = (data, mtime)
+    return best
+
+
+def agy_refresh():
+    """背景執行：跑 agy usage，寫自己的快取。"""
+    try:
+        OWN_DIR.mkdir(parents=True, exist_ok=True)
+        with open(OWN_DIR / "agy_usage.lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock.seek(0)
+            last = float(lock.read() or 0)
+            if time.time() - last < AGY_STALE or time.time() - agy_newest()[1] < AGY_STALE:
+                return
+            lock.seek(0)
+            lock.truncate()
+            lock.write(str(time.time()))
+            lock.flush()
+            for args in (["usage", "--json"], ["-p", "/usage", "--output-format", "json"]):
+                try:
+                    r = subprocess.run([str(AGY), *args], stdin=subprocess.DEVNULL, capture_output=True,
+                                       cwd=str(HOME), timeout=30)
+                    data = json.loads(r.stdout)["command"]["data"]
+                except Exception:
+                    continue
+                if r.returncode == 0 and isinstance(data.get("groups"), list):
+                    write_json(OWN_AGY, {"groups": data["groups"]})
+                    return
+    except Exception:
+        pass
+
+
+def agy_kick():
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--refresh-agy"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+        return True
+    except OSError:
+        return False
+
+
+def agy(now):
+    name = "agy"
+    data, mtime = agy_newest()
+    kicked = AGY.is_file() and now - mtime > AGY_STALE and agy_kick()
+    if not data:
+        if not AGY.is_file():
+            return unavailable("agy", name, f"找不到 {AGY}，也沒有用量快取")
+        return unavailable("agy", name, "還沒有用量快取，已在背景跑 agy usage，約 5 秒後再查" if kicked
+                           else "還沒有用量快取，背景刷新沒啟動成功")
+    flags, ws = set(), []
+    for g in data["groups"]:
+        gname = GROUP_LABEL.get(g.get("name"), g.get("name") or "?")
+        for b in sorted(g.get("buckets") or [], key=lambda b: b.get("window") != "5h"):
+            frac = b.get("remaining_fraction")
+            if b.get("disabled") or frac is None:
+                continue
+            w = b.get("window")
+            label = f"{gname} " + {"5h": "5 小時", "weekly": "週", "daily": "1 天"}.get(w, str(w))
+            try:
+                used = 100 * (1 - float(frac))
+            except (TypeError, ValueError):
+                continue
+            ws.append(window(label, used, b.get("reset_time"), now, flags))
+    note = f"agy usage（{ago(mtime, now)}）" + ("，背景更新中" if kicked else "")
+    return provider("agy", name, ws, note, flags)
+
+
+# ---------- main ----------
+
+def safe(fn, pid, name, now, box):
+    try:
+        box[pid] = fn(now)
+    except Exception as e:  # 失敗不丟例外
+        box[pid] = unavailable(pid, name, f"讀取失敗：{type(e).__name__}")
+
+
+def main():
+    if "--refresh-agy" in sys.argv:
+        agy_refresh()
+        return
+    now = time.time()
+    t0 = time.monotonic()
+    jobs = [(claude, "claude", "Claude"), (codex, "codex", "Codex"), (agy, "agy", "agy")]
+    box = {}
+    threads = [threading.Thread(target=safe, args=(fn, pid, name, now, box), daemon=True) for fn, pid, name in jobs]
+    for t in threads:
+        t.start()
+    for t in threads:  # one shared deadline for all of them: whoever is not back in time is reported unavailable
+        t.join(max(0, TOTAL_BUDGET - (time.monotonic() - t0)))
+    out = {"at": int(now), "providers": [dict(box[pid]) if pid in box else unavailable(pid, name, "讀取逾時（超過總時間上限）")
+                                         for _, pid, name in jobs]}
+    if "--json" in sys.argv:
+        print(json.dumps(out, ensure_ascii=False))
+        return
+    for p in out["providers"]:
+        if p["status"] != "ok":
+            print(f"{p['name']}: 無法取得 — {p['note']}")
+            continue
+        parts = []
+        for w in p["windows"]:
+            r = time.strftime(" %m/%d %H:%M 重置", time.localtime(w["resets_at"])) if w["resets_at"] else ""
+            parts.append(f"{w['label']} {w['pct']}%[{w['level']}]{r}")
+        print(f"{p['name']}: " + "；".join(parts) + f"  （{p['note']}）")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        if "--json" in sys.argv:
+            print(json.dumps({"at": int(time.time()), "providers": []}))
+    sys.stdout.flush()
+    for pid in CHILDREN:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    os._exit(0)  # daemon worker threads may still be running when time is up

@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Claude Code status line, as a pass-through: note this terminal's context use for the Herdr panel,
+then run the status line you had before (saved by `swarm statusline enable`) and print what it prints."""
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+raw = sys.stdin.read()
+config = Path(os.environ.get("CONCLAVE_CONFIG") or Path.home() / ".config" / "conclave-kit")
+pct = None
+try:
+    d = json.loads(raw)
+    used = (d.get("context_window") or {}).get("used_percentage")
+    pct = float(used) if used is not None else None  # null before the first reply: no number yet, don't write a fake 0
+    term = os.environ.get("HC_TERMINAL_ID")
+    if term and re.fullmatch(r"[A-Za-z0-9_-]+", term) and pct is not None:
+        (config / "ctx").mkdir(parents=True, exist_ok=True)
+        (config / "ctx" / f"{term}.json").write_text(
+            json.dumps({"pct": pct, "at": datetime.datetime.now().timestamp()}), encoding="utf-8")
+except Exception:
+    pass  # never break the status line over this
+
+try:
+    # Claude Code (2.1.x) puts the subscription's rate_limits in the status line JSON:
+    # {"five_hour": {"used_percentage", "resets_at"}, "seven_day": {…}}. Keep the latest for swarm/usage.
+    data = json.loads(raw)
+    rl = data.get("rate_limits") or {}
+    if isinstance(rl, dict):
+        # Each Claude process can redraw a different, cached account snapshot.
+        # Keep the PM's own reading independent of which process drew last.
+        payload = json.dumps({"rate_limits": rl, "at": datetime.datetime.now().timestamp()})
+        term = os.environ.get("HC_TERMINAL_ID", "")
+        if re.fullmatch(r"[A-Za-z0-9_-]+", term):
+            folder = config / "claude-usage"
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp = folder / f".{term}.{os.getpid()}.tmp"
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, folder / f"{term}.json")
+    if isinstance(rl, dict) and rl:
+        config.mkdir(parents=True, exist_ok=True)
+        tmp = config / f".claude-usage.{os.getpid()}.tmp"
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, config / "claude-usage.json")
+except Exception:
+    pass
+
+# `--id X` (added by `swarm statusline enable`) picks that settings file's own backup; without it, the older global one.
+bid = sys.argv[sys.argv.index("--id") + 1] if "--id" in sys.argv[:-1] else None
+backup = (config / "statusline" / bid / "statusline-original.json") if bid else (config / "statusline-original.json")
+try:
+    original = json.loads(backup.read_text(encoding="utf-8")).get("command")
+except Exception:
+    original = None
+if original and "statusline-tap" in str(original):
+    original = None  # a backup that points back at a tap would run forever: ignore it
+if original:
+    p = subprocess.run(original, shell=True, input=raw, capture_output=True, text=True)
+    sys.stdout.write(p.stdout)
+    sys.exit(p.returncode)
+print(f"ctx {pct:.0f}%" if pct is not None else "")

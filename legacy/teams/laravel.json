@@ -1,0 +1,47 @@
+{
+  "members": [
+    {
+      "name": "architect",
+      "agent": "claude",
+      "role": "architect",
+      "model": "opus",
+      "brief": "目標：{goal}。Laravel：負責 migration、Model、Service 的核心設計，業務邏輯放 Service，不放 Controller。檔案範圍照 PM 的分工貼文。"
+    },
+    {
+      "name": "implementer",
+      "agent": "claude",
+      "role": "implementer",
+      "model": "sonnet",
+      "brief": "目標：{goal}。Laravel：負責 Controller／Filament 頁面和 Feature 測試，跟 architect 約好 Service 介面。檔案範圍照 PM 的分工貼文。"
+    },
+    {
+      "name": "reviewer",
+      "agent": "claude",
+      "role": "reviewer",
+      "model": "sonnet",
+      "brief": "目標：{goal}。審查多租戶範圍（team_id）、權限、N+1 查詢和測試，只審不改。",
+      "readonly": true
+    },
+    {
+      "name": "tester",
+      "agent": "agy",
+      "role": "tester",
+      "brief": "目標：{goal}。跑測試套件並用瀏覽器實際操作新功能，回報問題。"
+    },
+    {
+      "name": "artist",
+      "agent": "codex",
+      "role": "artist",
+      "optional": true,
+      "brief": "目標：{goal}。只產圖片素材，規格和資料夾照 PM 的分工貼文，先給一張樣本確認風格。"
+    },
+    {
+      "name": "composer",
+      "agent": "claude",
+      "role": "composer",
+      "model": "haiku",
+      "optional": true,
+      "brief": "目標：{goal}。只產音樂和音效，規格和資料夾照 PM 的分工貼文，先給一段樣本確認風格。"
+    }
+  ]
+}

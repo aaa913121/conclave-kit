@@ -1,0 +1,8 @@
+#!/bin/sh
+# 無參數只檢查環境，明確指定 install 才安裝。
+cd "$(dirname "$0")" || exit 1
+case "$1" in
+    install|uninstall) exec python3 -B swarm/swarm "$@" ;;
+    "") exec python3 -B swarm/swarm doctor ;;
+    *) echo "Usage: ./setup [install|uninstall] [options]" >&2; exit 2 ;;
+esac

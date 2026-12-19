@@ -1,0 +1,8 @@
+{
+  "place": "right",
+  "size": 480,
+  "title": "Swarm",
+  "palette": [
+    { "title": "Swarm 看板", "command": "mod.open", "args": { "name": "swarm-board" }, "words": "swarm 看板 團隊 conclave" }
+  ]
+}

@@ -1,0 +1,1440 @@
+#!/usr/bin/env python3
+"""swarm: a board for a team of agents from different companies, built on herdr-core (hc).
+
+The board is one hc shared document (doc.get / doc.set through `hc connect`).
+Every write carries the version it read, so two members posting at once never
+overwrite each other: the late one rereads and retries. Posting a message wakes
+the members it names with `hc send`, the way @name wakes a worker in a swarm.
+The lead is the PM (`pm`): it plans, hands out work and signs it off.
+
+  swarm [start] [--pm claude|codex|agy]        in a project folder: hook it up, pick the PM (remembered), become the PM
+  swarm pm [claude|codex|agy]                  show or change this project's PM
+  swarm init --title "..." [--model M]         the PM starts the board
+  swarm add NAME --agent claude|codex|agy --role ROLE [--model M] [--effort E] "brief"
+  swarm set NAME [--model M] [--effort E]   change a member (claude: live; codex, agy: restart)
+  swarm post "@engineer the inventory screen is yours"
+  swarm read [--since N] [--json]
+  swarm wait [--since N] [--for NAME] [--timeout S]   (--version V: until the board changes at all)
+  swarm status [--json]
+  swarm route recommend docs small --backend orca --json
+  swarm insights [--json]
+  swarm resume SESSION_ID --agent codex|claude|agy
+  swarm kill NAME
+
+Python 3 standard library only. Needs `hc` on PATH and must run where hc
+reaches the core (inside a Herdr or hc terminal, or with HC_SESSION set).
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import secrets
+import select
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BOARD = os.environ.get("SWARM_BOARD", "swarm-board")
+LEAD = "pm"  # the member who started the board: plans, hands out work, closes the run
+RESERVED = {"all", LEAD}
+NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+MENTION_RE = re.compile(r"@([a-z][a-z0-9_-]{0,31})")
+
+
+class RpcError(Exception):
+    def __init__(self, err):
+        super().__init__(err.get("message", "hc error"))
+        self.kind = (err.get("data") or {}).get("kind")
+
+
+class Core:
+    """One `hc connect` conversation: JSON-RPC 2.0, one line each way."""
+
+    def __init__(self):
+        try:
+            self.p = subprocess.Popen(["hc", "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True, bufsize=1)
+        except FileNotFoundError:
+            sys.exit("swarm: hc is not on PATH")
+        self.n = 0
+        self.call("hello", {})
+
+    def call(self, method, params):
+        self.n += 1
+        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}) + "\n")
+        self.p.stdin.flush()
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                sys.exit("swarm: hc connect closed: " + self.p.stderr.read().strip())
+            msg = json.loads(line)
+            if msg.get("id") != self.n:
+                continue  # a notification, not our answer
+            if "error" in msg:
+                raise RpcError(msg["error"])
+            return msg["result"]
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+            self.p.wait(timeout=5)
+        except Exception:
+            self.p.kill()
+
+
+def empty_board():
+    return {"title": "", "members": {}, "posts": []}
+
+
+def load(core):
+    r = core.call("doc.get", {"name": BOARD})
+    return (r["value"] or empty_board()), r["version"]
+
+
+def update(core, change):
+    """Read, change, write with the version read; on a conflict read again."""
+    for _ in range(20):
+        board, version = load(core)
+        result = change(board)
+        try:
+            core.call("doc.set", {"name": BOARD, "version": version, "value": board})
+            return board, result
+        except RpcError as e:
+            if e.kind != "conflict":
+                raise
+            time.sleep(0.05)
+    sys.exit("swarm: the board kept changing under us; try again")
+
+
+def now():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def hc(*args, timeout=90):
+    r = subprocess.run(["hc", *args], capture_output=True, text=True, timeout=timeout)
+    out = (r.stdout or r.stderr).strip()
+    try:
+        return r.returncode, json.loads(out.splitlines()[-1]) if out else {}
+    except (json.JSONDecodeError, IndexError):
+        return r.returncode, {"text": out}
+
+
+def me(board, given=None):
+    """Who is posting: --as, $SWARM_NAME, or the member whose terminal this is."""
+    if given:
+        return given
+    if os.environ.get("SWARM_NAME"):
+        return os.environ["SWARM_NAME"]
+    tid = os.environ.get("HC_TERMINAL_ID")
+    for name, m in board["members"].items():
+        if tid and m.get("terminal") == tid:
+            return name
+    return "boss"  # a person typing in their own shell
+
+
+def recipients(board, text, sender):
+    # The @names a post starts with are who it is for; "問題直接 @coder 或 @artist" later in the
+    # text does not wake anyone. A post with no leading @name falls back to every @name in it.
+    lead = re.match(r"^\s*((?:@[a-z][a-z0-9_-]{0,31}[\s,，、]*)+)", text)
+    names = set(MENTION_RE.findall(lead.group(1) if lead else text))
+    live = {n for n, m in board["members"].items() if m.get("state") != "killed"}
+    if "all" in names:
+        names |= live
+    return sorted((names & live) - {sender})
+
+
+def deliver(board, post):
+    """Wake each named member by typing the post into its terminal."""
+    results = {}
+
+    def one(name):
+        m = board["members"][name]
+        if not m.get("terminal"):
+            results[name] = "no-terminal"  # e.g. a PM started from a plain shell: it reads the board
+            return
+        closing = post["done"] and post["from"] == LEAD  # the PM's [done] closes the run
+        hint = "專案收工了：不用回覆，停下來就好" if closing else f"回覆用 ./swarm/swarm post \"@{post['from']} …\"，看全部用 ./swarm/swarm read"
+        note = f"[看板 #{post['seq']}] {post['from']} → @{name}：{post['text']}\n（{hint}）"
+        code, out = hc("send", m["terminal"], note)
+        if code == 0:
+            results[name] = "queued" if out.get("status") == "working" and m.get("agent") == "agy" else "sent"
+        else:
+            msg = out.get("error", {}).get("message") if isinstance(out.get("error"), dict) else out.get("text", "")
+            results[name] = "blocked" if "blocked" in (msg or "") else "failed"
+
+    threads = [threading.Thread(target=one, args=(n,)) for n in post["to"]]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
+
+
+def add_request(board, title, seqs=None):
+    """One user goal can have several assignments. Keep metadata separate from chat."""
+    tasks = board.setdefault("tasks", [])
+    title = title.strip()
+    if not title:
+        sys.exit("swarm: 請提供任務簡介")
+    links = list(dict.fromkeys(seqs or []))
+    if links:
+        valid = {p["seq"] for p in board["posts"] if p["from"] == LEAD and not p["done"] and p["to"]}
+        used = {n for t in tasks for n in t["posts"]}
+        if set(links) - valid or used.intersection(links):
+            sys.exit("swarm: 只能指定尚未歸類的 PM 派工編號")
+    task = {"id": len(tasks) + 1, "title": title, "posts": links,
+            "start": min(links) if links else len(board["posts"]) + 1}
+    tasks.append(task)
+    if not links:
+        board["current_task"] = task["id"]
+    return task
+
+
+def observe(*args, **kwargs):
+    from insights import observe as save
+    save(CONFIG, *args, **kwargs)
+
+
+def cmd_task(a):
+    if a.done is None and (a.actual or a.role and a.posts):
+        sys.exit("swarm: --actual 用於結案，回填舊貼文不產生事前推薦")
+    if a.done is not None and (a.role or a.posts or a.title):
+        sys.exit("swarm: 結案不可同時建單")
+    if not a.actual and (a.qa != "untested" or a.rework or a.review != "none"
+                         or any(v is not None for v in (a.tokens, a.usd, a.rating))):
+        sys.exit("swarm: 驗收請指定 --actual 主責代理")
+    if a.actual and a.actual == a.review:
+        sys.exit("swarm: 自驗請用 --review self")
+    key = secrets.token_hex(6)
+    def change(board):
+        if a.done is None:
+            task = add_request(board, a.title or "", a.posts)
+            if os.getenv("CONCLAVE_INSIGHTS") != "0":
+                task["observation"] = key
+            return task
+        for task in board.get("tasks", []):
+            if task["id"] == a.done:
+                task.setdefault("done", len(board["posts"]))
+                if board.get("current_task") == a.done:
+                    board.pop("current_task")
+                return task
+        sys.exit("swarm: 找不到任務")
+    board, task = update(Core(), change)
+    observe(board, task, a)
+    print(f"任務 {task['id']}　{task['title']}")
+
+
+def do_post(core, text, sender=None, wake=True, task_id=None):
+    def change(board):
+        who = me(board, sender)
+        seq = (board["posts"][-1]["seq"] + 1) if board["posts"] else 1
+        post = {"seq": seq, "from": who, "to": recipients(board, text, who), "text": text, "at": now(),
+                "done": bool(re.match(r"^(@[a-z0-9_-]+\s*)*\[done\]", text.strip(), re.I))}
+        if who == LEAD and not post["done"] and post["to"]:
+            target = task_id if task_id is not None else board.get("current_task")
+            if target is not None:
+                task = next((t for t in board.get("tasks", []) if t["id"] == target), None)
+                if not task or "done" in task:
+                    sys.exit("swarm: 指定的任務不存在或已結束")
+                task["posts"].append(seq)
+        if who == LEAD and post["done"]:
+            for task in board.get("tasks", []):
+                task.setdefault("done", seq)
+            board.pop("current_task", None)
+        board["posts"].append(post)
+        return post
+
+    board, post = update(core, change)
+    if wake and post["to"]:
+        res = deliver(board, post)
+
+        def mark(b):
+            for p in b["posts"]:
+                if p["seq"] == post["seq"]:
+                    p["delivery"] = res
+        update(core, mark)
+        post["delivery"] = res
+    if post["from"] == LEAD:
+        for task in board.get("tasks", []):
+            if post["done"] and task.get("done") == post["seq"]:
+                observe(board, task)
+            elif post["seq"] in task["posts"]:
+                if not wake:
+                    post["delivery"] = {name: "argv" for name in post["to"]}
+                observe(board, task, post=post)
+    return post
+
+
+def fmt(p):
+    to = " ".join("@" + n for n in p.get("to", [])) or "（大家）"
+    tag = " ✅" if p.get("done") else ""
+    d = p.get("delivery") or {}
+    bad = [f"{n}:{s}" for n, s in d.items() if s not in ("sent", "argv")]
+    warn = f"  ⚠ {' '.join(bad)}" if bad else ""
+    return f"#{p['seq']} {p['at'][11:16]} {p['from']} → {to}{tag}{warn}\n    {p['text']}"
+
+
+# Choosing model and effort (looked up in each CLI's --help and binary strings on 2026-12-16; no session was opened):
+#   claude  start: --model <alias|name>, --effort low|medium|high|xhigh|max.  In a running chat: /model <name> and
+#           /effort <level> are slash commands (the binary has "Usage: /effort …" and "Effort set to … for this session"),
+#           so `swarm set` switches them live and the conversation is kept. Typing them through `hc send` was not tried
+#           against a real session.
+#   codex   start: -m <model>, -c model_reasoning_effort=<level> (named in --help; the allowed values depend on the model).
+#           The in-chat /model is an interactive picker, not scriptable, so changing means restart.
+#   agy     start: --model <id> (ids from `agy models`; the effort is also part of some ids), --effort none|low|medium|high|
+#           xhigh|max. /model and /effort in a chat are interactive pickers, so changing means restart.
+# models.json lists the efforts offered per agent ("efforts") and how a change is made ("switch": live | restart).
+AGENTS = {
+    # Each company's CLI, started the way it works under hc (see README.md). model: that CLI's own name
+    # for one of its models (add --model), so the PM can give light work to a smaller model.
+    "claude": lambda prompt, model, effort=None: ["claude", *(["--model", model] if model else []),
+                                                  *(["--effort", effort] if effort else []), prompt],
+    "codex": lambda prompt, model, effort=None: ["codex", "--no-daemon", "-s", "workspace-write", *(["-m", model] if model else []),
+                                                 *(["-c", f"model_reasoning_effort={effort}"] if effort else []),
+                                                 "-c", "sandbox_workspace_write.network_access=true", prompt],
+    "agy": lambda prompt, model, effort=None: ["agy", *(["--model", model] if model else []),
+                                               *(["--effort", effort] if effort else []), "-i", prompt],
+}
+
+
+def agent_info(agent):
+    """The models.json entry of one agent (efforts, switch), or {}."""
+    try:
+        for ag in json.loads((HERE / "models.json").read_text(encoding="utf-8")).get("agents", []):
+            if ag.get("id") == agent:
+                return ag
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def clean_effort(agent, effort):
+    """The effort if this agent offers it; otherwise None, with a note (ignored, never guessed)."""
+    if not effort:
+        return None
+    ok = agent_info(agent).get("efforts") or []
+    if effort in ok:
+        return effort
+    print(f"swarm: {agent} 不支援強度 {effort!r}，已忽略" + (f"（可用：{'、'.join(ok)}）" if ok else "（這家沒有可設的強度）"), flush=True)
+    return None
+
+
+PREFER = ["claude", "codex", "agy"]  # who takes over when a team file names a CLI you don't have
+BINARIES = {"claude": "claude", "codex": "codex", "agy": "agy"}
+
+
+def installed():
+    return [n for n in PREFER if shutil.which(BINARIES[n])]
+
+
+def cmd_models(a):
+    """What models the boss can use and what each is good for (models.json, from MODELS.md), with which CLIs are installed."""
+    try:
+        data = json.loads((HERE / "models.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        sys.exit(f"swarm: 讀不到 models.json：{e}")
+    have = installed()
+    agents = [{**ag, "installed": ag["id"] in have} for ag in data.get("agents", [])]
+    out = {"agents": agents}  # OmniRoute 偵測已移除（封存規劃第一階段），草稿見 legacy/docs/omniroute-draft.md
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False))
+        return
+    for ag in agents:
+        print(f"{ag['name']}{'' if ag['installed'] else '（未安裝）'}")
+        for m in ag["models"]:
+            roles = "、".join(f"{r['role']}={r['rank']}" for r in m.get("roles", []))
+            print(f"  {m['name']:<14} {roles}")
+
+
+def cmd_doctor(a):
+    """Say what is ready and what is missing. Nothing here is forced: any one agent CLI is enough."""
+    ok = True
+    found = shutil.which("hc")
+    print(f"{'✓' if found else '✗'} hc（herdr-core）" + ("" if found else "  ← 必要：照 herdr 的官方說明安裝"))
+    ok = bool(found)
+    have = installed()
+    for n in PREFER:
+        print(f"{'✓' if n in have else '·'} {n}" + ("" if n in have else "  （沒裝也可以，團隊範本會改用你有的）"))
+    if not have:
+        ok = False
+        print("✗ 一個 agent CLI 都沒有：至少裝 claude、codex、agy 其中一個並登入")
+    elif len(have) == 1:
+        print(f"→ 只有 {have[0]}：所有成員都會用它；tester、artist 這類要特定工具的職位能力會打折")
+    print("\n可以開工了：在這個資料夾執行 claude（或你裝的 agent），它就是 PM。" if ok
+          else "\n還有必要的東西沒裝，補齊後再執行一次 ./setup。")
+    sys.exit(0 if ok else 1)
+
+
+ADOPT_START, ADOPT_END = "<!-- conclave-kit:start -->", "<!-- conclave-kit:end -->"
+
+
+def adopt_block():
+    return (f"{ADOPT_START}\n## conclave-kit 團隊（PM 用）\n\n"
+            f"這個專案用 conclave-kit 帶團隊。你的第一則訊息說你是團隊成員（architect、implementer…）：照那則訊息做。"
+            f"沒被指派角色、是老闆直接開的：你是 **PM**，先讀 `{HERE}/RULES.md` 和 `{HERE}/roles/pm.md`。\n\n"
+            f"文件裡的 `./swarm/swarm` 在這個專案請讀成 `swarm`（已在 PATH）或 `{HERE}/swarm`。"
+            f"先跑 `swarm doctor` 看老闆裝了哪些 agent CLI。\n{ADOPT_END}\n")
+
+
+def cmd_adopt(a):
+    """Make conclave-kit usable from another project: `swarm` on PATH, and a PM pointer in its CLAUDE.md."""
+    target = Path(a.path).expanduser().resolve()
+    if not target.is_dir():
+        sys.exit(f"swarm: {target} is not a folder")
+    if target == HERE.parent:
+        sys.exit("swarm: that is conclave-kit itself; nothing to adopt")
+    dry = a.dry_run
+    link = Path.home() / ".local" / "bin" / "swarm"
+    me_ = HERE / "swarm"
+    if link.is_symlink() and link.resolve() == me_.resolve():
+        print(f"= {link} 已指向這裡")
+    elif link.exists() or link.is_symlink():
+        print(f"! {link} 已存在且不是這個專案的，沒有動它；請自己決定要不要換掉")
+    else:
+        print(f"{'會建立' if dry else '建立'} {link} -> {me_}")
+        if not dry:
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(me_)
+    if str(link.parent) not in os.environ.get("PATH", "").split(os.pathsep):
+        print(f"! {link.parent} 不在 PATH 裡；把它加進 shell 設定，否則只能用完整路徑 {me_}")
+    block = adopt_block()
+    names = ["CLAUDE.md"] + (["AGENTS.md"] if (target / "AGENTS.md").exists() else [])
+    for name in names:
+        f = target / name
+        old = f.read_text(encoding="utf-8") if f.exists() else ""
+        if ADOPT_START in old and ADOPT_END in old:
+            i, j = old.index(ADOPT_START), old.index(ADOPT_END) + len(ADOPT_END)
+            new = old[:i] + block.rstrip("\n") + old[j:]
+            verb = "更新"
+        else:
+            new = old + ("\n" if old and not old.endswith("\n\n") else "") + block
+            verb = "加入"
+        if new == old:
+            print(f"= {f} 內容已是最新")
+            continue
+        print(f"{'會' if dry else ''}{verb} {f} 裡的 conclave-kit 區塊")
+        if not dry:
+            f.write_text(new, encoding="utf-8")
+    if getattr(a, "quiet", False):
+        return
+    print("\n接下來：cd 進去，執行 swarm（或開你的 agent），它就是 PM。" if not dry else "\n（dry-run：什麼都沒改）")
+
+
+CONFIG = Path(os.environ.get("CONCLAVE_CONFIG") or Path.home() / ".config" / "conclave-kit")
+PM_PREF = CONFIG / "pm"
+
+
+def project_root(cwd):
+    p = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else Path(cwd)
+
+
+def is_adopted(root):
+    f = root / "CLAUDE.md"
+    return f.exists() and ADOPT_START in f.read_text(encoding="utf-8")
+
+
+def ask_yes(question):
+    """Ask on a terminal (Enter = yes). With nobody to ask, no: it edits someone's project."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    ans = input(f"{question} [Y/n] ").strip().lower()
+    return not ans or ans in ("y", "yes", "是")
+
+
+PROJECTS = CONFIG / "projects.json"  # project root -> {"pm": agent}; stays on this machine
+
+
+def load_projects():
+    try:
+        return json.loads(PROJECTS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def saved_pm(root):
+    return (load_projects().get(str(root)) or {}).get("pm")
+
+
+def save_pm(root, agent):
+    data = load_projects()
+    data.setdefault(str(root), {})["pm"] = agent
+    try:
+        PROJECTS.parent.mkdir(parents=True, exist_ok=True)
+        PROJECTS.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        PM_PREF.parent.mkdir(parents=True, exist_ok=True)
+        PM_PREF.write_text(agent + "\n", encoding="utf-8")  # the suggestion for the next new project
+    except OSError:
+        pass
+
+
+def choose_pm(have, want, root, change=False):
+    """The project's PM: asked for once, then remembered. --pm or --change picks again."""
+    if want:
+        if want not in have:
+            sys.exit(f"swarm: {want} 沒裝（有的：{', '.join(have) or '無'}）；跑 ./setup 看看")
+        return want
+    kept = saved_pm(root)
+    if kept in have and not change:
+        return kept
+    try:
+        last = PM_PREF.read_text(encoding="utf-8").strip()
+    except OSError:
+        last = None
+    default = kept if kept in have else last if last in have else have[0]
+    if len(have) == 1 or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return default
+    print("誰當這個專案的 PM？")
+    for i, n in enumerate(have, 1):
+        print(f"  {i}. {n}{'（預設）' if n == default else ''}")
+    ans = input("輸入編號或名稱，直接 Enter 用預設：").strip().lower()
+    if not ans:
+        return default
+    if ans.isdigit() and 1 <= int(ans) <= len(have):
+        return have[int(ans) - 1]
+    if ans in have:
+        return ans
+    sys.exit(f"swarm: 看不懂 {ans!r}")
+
+
+def open_pm(root, agent, expected):
+    """Hand off the PM role without ending a conversation or resetting the board."""
+    core = Core()
+    board, _ = load(core)
+    previous = board["members"].get(LEAD) or {}
+    old = previous.get("terminal") or ""
+    if expected is not None and expected != old:
+        sys.exit("swarm: PM 已變更，請重新確認")
+    space = None
+    if old and previous.get("state") != "killed":
+        code, info = hc("get", old, "--json", timeout=5)
+        if code == 0:
+            cwd = (info.get("foreground") or {}).get("cwd") or info.get("cwd")
+            if not cwd or project_root(cwd).resolve() != root.resolve():
+                sys.exit("swarm: 目前看板的 PM 在另一個專案，未切換")
+            space = (info.get("labels") or {}).get("herdr.space")
+        elif not terminal_gone(old):
+            sys.exit("swarm: 無法核對原本的 PM，未切換")
+    prompt = (f"你是 {root} 的新 PM。請先讀 {HERE}/RULES.md 和 {HERE}/roles/pm.md。"
+              f"看板已保留，指令用 {HERE}/swarm。這次只需回覆已待命。"
+              "不要初始化看板、派工、發訊息或修改檔案，等我提出新任務。")
+    argv = AGENTS[agent](prompt, None)
+    argv[0] = shutil.which(agent) or agent
+    opts = {"name": f"{root.name} · {agent} PM", "folder": str(root)}
+    if space:
+        opts["space"] = space
+    ok, out = app_do("tab.new", json.dumps(opts))
+    term = out.get("terminal")
+    if not ok or not term:
+        sys.exit("swarm: 無法建立 PM 分頁，" + str(out.get("error") or "未取得新終端機"))
+    # Herdr runs argv via zsh -lic "$@". A user's startup files can reset $@.
+    # Only type into the newly created local shell, never an existing session.
+    if term == old:
+        sys.exit("swarm: 未取得新分頁")
+    sent = False
+    for _ in range(24):
+        time.sleep(0.5)
+        code, info = hc("get", term, "--json", timeout=5)
+        if code or info.get("state") != "live":
+            break
+        fg = info.get("foreground") or {}
+        name = Path(fg.get("name") or "").name
+        if sent and (name == agent or (agent == "claude" and name == "claude-code")):
+            break
+        if not sent and name in ("zsh", "bash", "sh", "fish") and fg.get("cwd") == str(root):
+            code, _ = hc("send", term, shlex.join(argv), timeout=8)
+            if code:
+                break
+            sent = True
+    else:
+        sys.exit("swarm: 無法確認新 PM 已啟動，原 PM 仍保留")
+    if code or not sent or info.get("state") != "live":
+        sys.exit("swarm: 新終端機未正常啟動，請查看新分頁，原 PM 仍保留")
+
+    def handoff(b):
+        current = b["members"].get(LEAD) or {}
+        if current == previous:
+            if current.get("agent") == "claude" and old:
+                b["claude_terminal"] = old
+            b["members"][LEAD] = {"role": LEAD, "agent": agent, "terminal": term,
+                                  "state": "live", "since": now(), "cwd": str(root), "model": None}
+        elif current.get("terminal") != term:
+            sys.exit("swarm: 開啟分頁期間 PM 已變更，未覆寫")
+    update(core, handoff)
+    save_pm(root, agent)
+    print(f"PM = {agent}（{term}），已開新分頁並保留看板。")
+    open_panel(term)
+
+
+def cmd_pm(a):
+    """Show or change this project's PM. Changing ends the PM's current conversation; the next `swarm` uses the new one."""
+    root = project_root(os.getcwd())
+    have = installed()
+    kept = saved_pm(root)
+    if not a.agent:
+        if a.json:
+            print(json.dumps({"project": str(root), "pm": kept, "have": have}, ensure_ascii=False))
+        else:
+            print(f"{root.name}：PM = {kept or '還沒選（執行 swarm 時會問）'}；可用：{', '.join(have) or '無'}")
+        return
+    if a.agent not in have:
+        sys.exit(f"swarm: {a.agent} 沒裝（有的：{', '.join(have) or '無'}）")
+    if a.open:
+        return open_pm(root, a.agent, a.expect_terminal)
+    save_pm(root, a.agent)
+    stopped = False
+    if kept and kept != a.agent:
+        try:
+            board, _ = load(Core())
+            pm = board["members"].get(LEAD)
+            term = pm and pm.get("state") != "killed" and pm.get("terminal")
+            if term:
+                code, info = hc("get", term, "--json")
+                cwd = (info or {}).get("cwd") or ""
+                if code == 0 and (cwd == str(root) or cwd.startswith(str(root) + "/")):
+                    cmd_kill(argparse.Namespace(name=LEAD))
+                    stopped = True
+        except SystemExit:
+            pass
+    print(f"{root.name} 的 PM 改成 {a.agent}" + ("；原本的 PM 對話已結束，" if stopped else "；") + "下次執行 swarm 就會用它。")
+
+
+PANELS = CONFIG / "panels.json"  # tab id -> the board panel pane we opened there
+
+
+def app_do(*args):
+    p = subprocess.run(["herdr-app", "do", *args], capture_output=True, text=True, timeout=15)
+    try:
+        out = json.loads(p.stdout)
+    except ValueError:
+        out = {}
+    return p.returncode == 0 and "error" not in out, out
+
+
+def sync_panel(src, mod):
+    """Install the board panel, or bring an installed one up to the repo's copy.
+
+    Only the files the repo ships (main.js, mod.json…) are copied; files Herdr adds itself
+    (gpui-kit.d.ts, jsconfig.json) stay. A file about to be overwritten is saved first to
+    ~/.config/conclave-kit/panel-backup/<time>/. Herdr hot-reloads mods, so a running panel
+    picks up the change without a restart."""
+    if not mod.exists():
+        shutil.copytree(src, mod)
+        print(f"已把看板面板裝進 {mod}", flush=True)
+        return
+    changed = [f for f in sorted(src.iterdir()) if f.is_file()
+               and (not (mod / f.name).is_file() or (mod / f.name).read_bytes() != f.read_bytes())]
+    if not changed:
+        return
+    backup = CONFIG / "panel-backup" / time.strftime("%Y%m%d-%H%M%S")
+    for f in changed:
+        if (mod / f.name).is_file():
+            backup.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(mod / f.name, backup / f.name)
+        shutil.copy2(f, mod / f.name)
+    note = f"（舊檔備份在 {backup}）" if backup.exists() else ""
+    print(f"已更新看板面板：{'、'.join(f.name for f in changed)}{note}", flush=True)
+
+
+def open_panel(terminal=None):
+    """Show the board panel beside this terminal in Herdr (once per tab). Says why when it can't; never fails the start."""
+    mine = terminal or os.environ.get("HC_TERMINAL_ID")
+    if not mine or not shutil.which("herdr-app"):
+        return
+    try:
+        home = Path(os.environ.get("HERDR_APP_HOME") or Path.home() / ".config" / "herdr-app")
+        mod = home / "mods" / "swarm-board"
+        sync_panel(HERE.parent / "legacy" / "herdr-mod" / "swarm-board", mod)
+        p = subprocess.run(["herdr-app", "ls"], capture_output=True, text=True, timeout=15)
+        tab = pane = None
+        for sp in json.loads(p.stdout).get("spaces", []):
+            for t in sp.get("tabs", []):
+                for term in t.get("terminals", []):
+                    if term.get("terminal") == mine:
+                        tab, pane = t["id"], term.get("pane")
+        if not tab or not pane:
+            return
+        try:
+            known = json.loads(PANELS.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            known = {}
+        if known.get(tab) and app_do("pane.focus", "--pane", known[tab])[0]:
+            app_do("pane.focus", "--terminal", mine)  # it is still there: just give the keyboard back
+            return
+        ok, out = app_do("pane.split", "--pane", pane, "--direction", "right", "--mod", "swarm-board",
+                         "--props", json.dumps({"tab": "overview"}))
+        if ok and out.get("pane"):
+            known[tab] = out["pane"]
+            PANELS.parent.mkdir(parents=True, exist_ok=True)
+            PANELS.write_text(json.dumps(known), encoding="utf-8")
+            app_do("pane.focus", "--terminal", mine)
+        else:
+            print("（看板面板沒能自動開，之後可以按 ⇧⌘P 搜尋「Swarm 看板」）", flush=True)
+    except Exception as e:  # the panel is a convenience
+        print(f"（看板面板沒能自動開：{str(e)[:80]}）", flush=True)
+
+
+def cmd_start(a):
+    """In a project folder: hook it up to conclave-kit if it isn't, pick the PM's agent, and become the PM."""
+    root = project_root(os.getcwd())
+    have = installed()
+    if not have:
+        sys.exit("swarm: 一個 agent CLI 都沒有（claude、codex、agy），先裝一個並登入；跑 ./setup 看看")
+    if root.resolve() == HERE.parent:
+        print("這裡就是 conclave-kit 本身，不用接上。")
+    elif not is_adopted(root):
+        if a.yes or ask_yes(f"「{root.name}」還沒接上 conclave-kit。要在 {root}/CLAUDE.md 加一段說明嗎？"):
+            cmd_adopt(argparse.Namespace(path=str(root), dry_run=False, quiet=True))
+        else:
+            print("沒有接上也可以開始：PM 的說明會用絕對路徑帶進去。", flush=True)
+    agent = choose_pm(have, a.pm, root, a.change)
+    first = saved_pm(root) is None
+    save_pm(root, agent)
+    try:
+        board, _ = load(Core())
+        pm = board["members"].get(LEAD)
+        if pm and pm.get("state") != "killed":
+            print(f"注意：看板上還有一個進行中的專案「{board.get('title') or BOARD}」；PM 開工時會問你要不要接續或重來。")
+    except SystemExit:
+        pass
+    except Exception:
+        pass
+    prompt = (f"你是這個專案的 PM。先讀 {HERE}/RULES.md 和 {HERE}/roles/pm.md，照著做；"
+              f"看板指令請用 {HERE}/swarm（文件裡的 ./swarm/swarm 就是它）。讀完先問我這次要做什麼。")
+    argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[agent](prompt, None)
+    print(f"→ 用 {agent} 當 PM，在 {root}" + ("" if first else "（這個專案固定用它；swarm --change 或在面板可更換）"), flush=True)
+    register_pm(agent)
+    if not a.no_panel and not a.cmd:
+        open_panel()
+    os.chdir(root)
+    os.execvp(argv[0], argv)
+
+
+def pick_agent(member):
+    """The agent a team member really runs on: its own pick if installed, else the first one you have."""
+    want, model = member["agent"], member.get("model")
+    have = installed()
+    if want in have:
+        return want, model
+    if member.get("optional") or not have:
+        return None, None
+    return have[0], None  # model names belong to one CLI, so don't carry them over
+
+
+# A read-only reviewer: only reading tools, and Bash limited to the board and read-only git. Anything else
+# (running tests, writing a file with printf) stops and waits for the boss. Denying Edit/Write alone is not
+# enough: the agent just writes the file through Bash. These flags go AFTER the prompt (they take lists).
+READONLY_BASH = [f"Bash({HERE}/swarm *)", "Bash(./swarm/swarm *)", "Bash(swarm *)",
+                 "Bash(git diff*)", "Bash(git log*)", "Bash(git status*)", "Bash(git show*)"]
+
+
+def readonly_argv(argv):
+    return [*argv, "--tools", "Read,Grep,Glob,Bash", "--allowedTools", *READONLY_BASH]
+
+
+def cmd_init(a):
+    core = Core()
+    mine = os.environ.get("HC_TERMINAL_ID")
+
+    def change(board):
+        cur = board["members"].get(LEAD)
+        # `swarm` already put this terminal on the board as the PM: init then only names the job.
+        own = bool(cur and mine and cur.get("terminal") == mine and cur.get("state") != "killed")
+        if cur and not a.force and not own:
+            sys.exit("swarm: this board already has a PM (use --force to start over)")
+        if a.force:
+            board.clear()
+            board.update(empty_board())
+        board["title"] = a.title
+        old = cur if own and not a.force else {}
+        board["members"][LEAD] = {"agent": a.agent or old.get("agent") or "claude", "role": LEAD,
+                                  "model": a.model or old.get("model"), "terminal": mine,
+                                  "state": "live", "since": old.get("since") or now()}
+    update(core, change)
+    print(f"board {BOARD}: {a.title} ({LEAD} = {mine or 'this shell'})")
+
+
+def register_pm(agent, terminal=None):
+    """Put a terminal (default: this one) on the board as the PM, so the panel counts it."""
+    mine = terminal or os.environ.get("HC_TERMINAL_ID")
+    if not mine:
+        return False
+    try:
+        core = Core()
+        board, _ = load(core)
+        cur = board["members"].get(LEAD)
+        if cur and cur.get("state") == "live" and cur.get("terminal") == mine and cur.get("agent") == agent:
+            return True
+        if cur and cur.get("state") != "killed" and cur.get("terminal") not in (None, mine):
+            code, _ = hc("get", cur["terminal"], "--json")
+            if code == 0:
+                return False  # another PM is alive on this board: leave it alone
+
+        def change(b):
+            if b["members"].get(LEAD) != cur:
+                sys.exit("swarm: PM 已變更")
+            if cur and cur.get("agent") == "claude" and cur.get("terminal"):
+                b["claude_terminal"] = cur["terminal"]
+            if not b["posts"]:
+                b["title"] = "待命"
+            b["members"][LEAD] = {"agent": agent, "role": LEAD, "model": None, "terminal": mine,
+                                  "state": "live", "since": now()}
+        update(core, change)
+        return True
+    except (SystemExit, Exception):
+        return False  # the board is a convenience here; the PM can still `swarm init` itself
+
+
+def claude_settings():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+
+
+def backup_id(f):
+    """Short id of one settings file's path: each CLAUDE_CONFIG_DIR keeps its own backup, never a shared one."""
+    import hashlib
+    return hashlib.sha1(str(Path(os.path.realpath(f))).encode("utf-8")).hexdigest()[:12]  # symlink and real path: one id
+
+
+def backup_dir(f):
+    return CONFIG / "statusline" / backup_id(f)
+
+
+def tap_command(f=None):
+    """The status line command for settings file f; it carries the id so statusline-tap reads f's own backup."""
+    base = f"python3 {HERE}/statusline-tap"
+    return f"{base} --id {backup_id(f)}" if f is not None else base
+
+
+def is_tap(cmd, f):
+    """Ours: the per-file command, or the older one without --id (which used a single global backup)."""
+    return cmd in (tap_command(f), tap_command())
+
+
+def cmd_statusline(a):
+    """Show the PM's context use in the panel: route Claude Code's status line through statusline-tap (keeps yours)."""
+    f = claude_settings()
+    try:
+        data = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+    except ValueError:
+        sys.exit(f"swarm: {f} 不是有效的 JSON，沒有動它")
+    if not isinstance(data, dict):
+        sys.exit(f"swarm: {f} 不是 JSON 物件，沒有動它")
+    cur = data.get("statusLine") if isinstance(data.get("statusLine"), dict) else None
+    on = bool(cur and is_tap(cur.get("command"), f))
+    legacy = on and cur.get("command") == tap_command()  # enabled by the old version: backup is the global file
+    if a.action == "status":
+        if a.json:
+            print(json.dumps({"enabled": on}))
+        else:
+            print("已啟用" if on else "未啟用")
+        return
+    bdir = backup_dir(f)
+    saved = CONFIG / "statusline-original.json" if legacy else bdir / "statusline-original.json"
+    if a.action == "enable":
+        if on:
+            # already on (maybe by an older version): fill in only what is missing, keep the backup as it is
+            if "refreshInterval" in cur:
+                print("已經啟用了")
+                return
+            cur["refreshInterval"] = 30
+            f.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print("已經啟用了；補上缺的 refreshInterval（其餘設定與原本的備份都沒動）。")
+            return
+        if cur and "statusline-tap" in str(cur.get("command", "")):
+            # a tap command that is not this file's own (another id, another checkout): never keep it as "the original",
+            # the tap would end up running itself
+            sys.exit(f"swarm: {f} 的狀態列已經是某個 statusline-tap（{cur.get('command')}），不是原本的狀態列，沒有動它。"
+                     f"請先用啟用它的那份 swarm 執行 statusline disable，或手動改回你原本的狀態列。")
+        bdir.mkdir(parents=True, exist_ok=True)
+        saved.write_text(json.dumps(cur or {}, ensure_ascii=False), encoding="utf-8")
+        (bdir / "settings.json.before").write_text(f.read_text(encoding="utf-8") if f.exists() else "{}", encoding="utf-8")
+        data["statusLine"] = {"type": "command", "command": tap_command(f), "padding": (cur or {}).get("padding", 0),
+                               "refreshInterval": 30}  # Claude Code >= 2.1.97: redraw (so the tap writes) even while the PM is idle
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"已啟用：{f} 的 statusLine 改走 statusline-tap" + ("，你原本的狀態列照樣顯示" if cur else "") + "。")
+        print(f"還原：swarm statusline disable（改之前的備份在 {bdir}/settings.json.before）")
+        return
+    if not on:  # disable
+        print("本來就沒啟用")
+        return
+    try:
+        old = json.loads(saved.read_text(encoding="utf-8"))
+        if not isinstance(old, dict):
+            raise ValueError("not an object")
+    except (OSError, ValueError):
+        sys.exit(f"swarm: 讀不到原本狀態列的備份（{saved}），沒有動 {f}。"
+                 f"可從 {saved.parent}/settings.json.before 手動還原。")
+    if old.get("command"):
+        data["statusLine"] = old
+    else:
+        data.pop("statusLine", None)
+    f.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print("已停用，狀態列還原成原本的。")
+
+
+def cmd_register(a):
+    """An agent you opened by hand in this project is its PM (that is the rule): put it on the board and remember it."""
+    root = project_root(os.getcwd())
+    term = a.terminal or os.environ.get("HC_TERMINAL_ID")
+    if not term:
+        sys.exit("swarm: 要登記哪個終端機？給 --terminal，或在 herdr 的終端機裡執行")
+    done = register_pm(a.agent, term)
+    if done:
+        save_pm(root, a.agent)  # only when it took: a refused one must not change the project's PM
+    print(f"{root.name} 的 PM = {a.agent}（{term}）" + ("，已登記到看板" if done else "；看板上已有別的 PM，沒有動它"))
+
+
+def cmd_add(a):
+    if not NAME_RE.match(a.name) or a.name in RESERVED:
+        sys.exit(f"swarm: bad member name {a.name!r} (a-z 0-9 - _, not all or {LEAD})")
+    core = Core()
+    board, _ = load(core)
+    if a.name in board["members"] and board["members"][a.name].get("state") != "killed":
+        sys.exit(f"swarm: {a.name} is already on the board")
+    cwd = str(Path(a.cwd or os.getcwd()).resolve())
+    role_file = HERE / "roles" / f"{a.role}.md"
+    rules = HERE / "RULES.md"
+    prompt = (f"你是這個專案團隊的 {a.name}（{a.role}）。先讀 {rules} 和 {role_file}，照著做。"
+              f"文件裡的 ./swarm/swarm 在你的資料夾可能不存在，看板指令請用 {HERE}/swarm。"
+              f"你的任務：{a.brief}")
+    effort = clean_effort(a.agent, getattr(a, "effort", None))
+    argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, a.model, effort)
+    ro = bool(getattr(a, "readonly", False))
+    if ro and a.agent == "claude" and not a.cmd:
+        argv = readonly_argv(argv)
+    elif ro:
+        print(f"swarm: {a.name} 設為唯讀，但這個限制目前只對 claude 有效；{a.agent} 只能靠任務說明約束", flush=True)
+    labels = ["--label", f"swarm={BOARD}", "--label", f"swarm.role={a.role}", "--label", f"swarm.agent={a.agent}"]
+    mine = os.environ.get("HC_TERMINAL_ID")
+    if mine:  # show the member beside the PM in the Herdr window
+        code, info = hc("get", mine, "--json")
+        for k in ("herdr.space",):
+            v = (info.get("labels") or {}).get(k)
+            if v:
+                labels += ["--label", f"{k}={v}"]
+    code, out = hc("run", "--bg", "--json", "--outlive-parent", "--name", a.name, "--cwd", cwd, *labels, "--", *argv)
+    if code != 0 or "address" not in out:
+        sys.exit(f"swarm: hc run failed: {out}")
+
+    def change(b):
+        b["members"][a.name] = {"agent": a.agent, "role": a.role, "model": a.model, "effort": effort,
+                                "terminal": out["address"], "readonly": ro, "cwd": cwd, "state": "live", "since": now()}
+    update(core, change)
+    post = do_post(core, f"@{a.name} {a.brief}", sender=me(board), wake=False)
+
+    def mark(b):
+        for p in b["posts"]:
+            if p["seq"] == post["seq"]:
+                p["delivery"] = {a.name: "argv"}
+    update(core, mark)
+    print(f"{a.name} = {out['address']} ({a.agent}{' ' + a.model if a.model else ''}{' effort=' + effort if effort else ''}, {a.role}); brief is #{post['seq']}")
+
+
+def terminal_gone(term):
+    """True only when herdr-core says there is no such terminal; any other failure is 'not sure', never 'gone'."""
+    code, out = hc("get", term, "--json")
+    if code == 0:
+        return False
+    return bool(re.search(r"no such|not found|unknown|does not exist|gone", json.dumps(out, ensure_ascii=False).lower()))
+
+
+def restart_member(name, expect, model, effort, brief):
+    """Kill a member and add it again with the same agent / role / folder / readonly (and the given model, effort).
+    expect = the terminal the caller meant: if the board has someone else under that name by now, nothing is touched.
+    The old one must really be gone before the new one starts."""
+    core = Core()
+    board, _ = load(core)
+    m = board["members"].get(name)
+    if not m or m.get("state") == "killed":
+        sys.exit(f"swarm: 看板上沒有進行中的成員 {name}")
+    if expect and m.get("terminal") != expect:
+        sys.exit(f"swarm: {name} 的終端機已經不是 {expect}（換人了），取消，沒有動他")
+    if not m.get("cwd"):
+        sys.exit(f"swarm: 不知道 {name} 原本的資料夾，不重開（避免跑到別的專案）")
+    ro = m.get("readonly")
+    if ro is None:
+        ro = m.get("role") == "reviewer"  # older members: the reviewer is read-only by role
+    cmd_kill(argparse.Namespace(name=name, expect_terminal=m.get("terminal")))  # exits if it is still there
+    cmd_add(argparse.Namespace(name=name, brief=brief, agent=m["agent"], role=m.get("role") or name, model=model,
+                               effort=effort, cwd=m["cwd"], cmd=None, readonly=bool(ro)))
+
+
+def cmd_reopen(a):
+    """Bring back a member whose terminal was closed (same agent, role, model, effort, folder, read-only)."""
+    board, _ = load(Core())
+    m = board["members"].get(a.name) or {}
+    restart_member(a.name, a.expect_terminal, m.get("model"), m.get("effort"),
+                   "你的終端機被關掉後重新開了。先用看板指令讀看板，接續你原本的工作；不確定該做什麼就 @pm 問。")
+    print(f"{a.name} 已重開")
+
+
+def cmd_set(a):
+    """Change a member's model and/or effort. Claude: typed into the running chat as /model and /effort (conversation kept),
+    only while it is idle and only written to the board once the chat shows the change.
+    Codex / agy: no scriptable way in a running chat, so kill and add again with the new options (conversation ends).
+    The PM is not switched here: its chat is the boss's; restart the PM instead (swarm --change, or reopen it in the panel)."""
+    if a.name == LEAD:
+        sys.exit("swarm: PM 不在這裡切換（會動到老闆正在用的對話）；要換模型請重開 PM")
+    if not a.model and not a.effort:
+        sys.exit("swarm: 至少要給 --model 或 --effort")
+    core = Core()
+    board, _ = load(core)
+    m = board["members"].get(a.name)
+    if not m or m.get("state") == "killed":
+        sys.exit(f"swarm: 看板上沒有進行中的成員 {a.name}")
+    if a.expect_terminal and m.get("terminal") != a.expect_terminal:
+        sys.exit(f"swarm: {a.name} 的終端機已經不是 {a.expect_terminal}（換人了），取消，沒有動他")
+    info = agent_info(m["agent"])
+    efforts = info.get("efforts") or []
+    if a.effort and a.effort not in efforts:
+        sys.exit(f"swarm: {m['agent']} 不支援強度 {a.effort!r}" + (f"（可用：{'、'.join(efforts)}）" if efforts else "（這家沒有可設的強度）"))
+    known = [x.get("id") for x in info.get("models", []) if isinstance(x, dict) and isinstance(x.get("id"), str)]
+    if a.model and a.model not in known:  # an empty or broken list refuses too: no arbitrary strings typed into a chat
+        sys.exit(f"swarm: {m['agent']} 的模型清單" + (f"裡沒有 {a.model!r}（可用：{'、'.join(known)}）" if known else "是空的或讀不到，不能指定模型"))
+    new_model, new_effort = a.model or m.get("model"), a.effort or m.get("effort")
+    if info.get("switch") == "live" and m.get("terminal"):
+        term = m["terminal"]
+        code, st = hc("get", term, "--json")
+        state = (st.get("status") or {}).get("state") if isinstance(st.get("status"), dict) else st.get("state")
+        if code != 0 or state not in ("idle", "done"):
+            sys.exit(f"swarm: {a.name} 現在{'不在線' if code != 0 else '不是閒置（' + str(state) + '）'}，閒下來再切")
+
+        def screen():
+            return subprocess.run(["hc", "read", term], capture_output=True, text=True, timeout=30).stdout or ""
+        for cmd, mark in ([(f"/model {a.model}", "Set model to")] if a.model else []) + ([(f"/effort {a.effort}", "Effort set to")] if a.effort else []):
+            before = screen().count(mark)
+            code, out = hc("send", term, cmd)
+            if code != 0:
+                sys.exit(f"swarm: 送不出 {cmd}：{out}（沒有改看板）")
+            for _ in range(10):  # up to ~5 s for the chat to say it took
+                time.sleep(0.5)
+                if screen().count(mark) > before:
+                    break
+            else:
+                sys.exit(f"swarm: 已送出 {cmd}，但沒在畫面上看到『{mark}…』，不確定有沒有生效，沒有改看板；請看他的畫面")
+
+        def change(b):
+            if b["members"].get(a.name, {}).get("terminal") == term:
+                b["members"][a.name]["model"], b["members"][a.name]["effort"] = new_model, new_effort
+        update(core, change)
+        print(f"{a.name} 已即時切換（model={new_model or '預設'}, effort={new_effort or '預設'}），對話保留")
+        return
+    restart_member(a.name, a.expect_terminal or m.get("terminal"), new_model, new_effort,
+                   "你的終端機因為更換模型／強度而重開。先用看板指令讀看板，接續你原本的工作；不確定該做什麼就 @pm 問。")
+    print(f"{a.name} 已用新設定重開（對話已結束）")
+
+
+def cmd_up(a):
+    """Start every member of a team file (teams/NAME.json) in one go."""
+    f = Path(a.team) if a.team.endswith(".json") else HERE.parent / "legacy" / "teams" / f"{a.team}.json"
+    try:
+        team = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        sys.exit(f"swarm: cannot read team file {f}: {e}")
+    want = set(filter(None, (a.with_ or "").split(",")))
+    for m in team["members"]:
+        if m.get("optional") and m["name"] not in want:
+            continue  # optional members (artist, composer...) only start when named in --with
+        brief = m["brief"].replace("{goal}", a.goal)
+        agent, model = pick_agent(m)
+        if not agent and m.get("optional") and installed():
+            print(f"swarm: 略過 {m['name']}：範本指定 {m['agent']}，你沒裝")
+            continue
+        if not agent:
+            sys.exit("swarm: no agent CLI found (claude, codex or agy); run ./setup")
+        if agent != m["agent"]:
+            print(f"swarm: {m['name']} 範本指定 {m['agent']}，你沒裝，改用 {agent}")
+        ns = argparse.Namespace(name=m["name"], brief=brief, agent=agent, role=m["role"],
+                                model=model, effort=m.get("effort"), cwd=a.cwd, cmd=None, readonly=bool(m.get("readonly")))
+        cmd_add(ns)
+
+
+def cmd_post(a):
+    core = Core()
+    p = do_post(core, a.text, sender=a.as_, task_id=a.task)
+    print(fmt(p))
+
+
+def cmd_read(a):
+    core = Core()
+    board, version = load(core)
+    posts = [p for p in board["posts"] if p["seq"] > a.since]
+    if a.last:
+        posts = posts[-a.last:]
+    if a.json:
+        print(json.dumps({"version": version, "title": board["title"], "members": board["members"],
+                          "claude_terminal": board.get("claude_terminal"),
+                          "tasks": board.get("tasks", []), "posts": posts}, ensure_ascii=False))
+        return
+    print(f"== {board['title'] or BOARD} ==")
+    for task in board.get("tasks", []):
+        if "done" not in task:
+            print(f"任務 {task['id']}　{task['title']}")
+    for p in posts:
+        print(fmt(p))
+
+
+def cmd_wait(a):
+    """Sleep until a post newer than --since appears (for --for NAME: one naming it).
+    --version V (the board panel): until the board is no longer version V. A reset, a new member,
+    a kill and a delivery mark write the board without adding a post."""
+    core = Core()
+    deadline = time.time() + a.timeout
+
+    def found():
+        board, version = load(core)
+        if a.version is not None:
+            return ([] if version == a.version else [version]), version
+        hits = [p for p in board["posts"] if p["seq"] > a.since
+                and (not a.for_ or a.for_ in p.get("to", []) or "all" in MENTION_RE.findall(p["text"]))]
+        return hits, version
+
+    hits, _ = found()
+    alarm = None
+    if not hits:
+        # --any: also wake when a member needs a person (blocked) or its program ends.
+        args = ["hc", "events", "--doc", BOARD, "--json"] + (["--label", f"swarm={BOARD}"] if a.any else [])
+        ev = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
+        try:
+            while not hits and not alarm and time.time() < deadline:
+                ready, _, _ = select.select([ev.stdout], [], [], max(0.0, deadline - time.time()))
+                if not ready:
+                    break
+                line = ev.stdout.readline()
+                if not line:
+                    break
+                try:
+                    params = json.loads(line).get("params") or {}
+                except json.JSONDecodeError:
+                    continue
+                kind = params.get("type")
+                if kind == "doc":
+                    hits, _ = found()
+                elif a.any and kind in ("finished", "lost"):
+                    alarm = f"{kind}: {json.dumps(params, ensure_ascii=False)[:300]}"
+                elif a.any and kind == "status" and "blocked" in json.dumps(params):
+                    alarm = f"blocked: {json.dumps(params, ensure_ascii=False)[:300]}"
+        finally:
+            ev.kill()
+    if a.version is not None:
+        print(f"version {hits[0]}" if hits else alarm or "no change")
+    elif a.json:
+        print(json.dumps({"posts": hits, "alarm": alarm}, ensure_ascii=False))
+    else:
+        for p in hits:
+            print(fmt(p))
+        if alarm:
+            print("⚠ " + alarm)
+    sys.exit(0 if hits or alarm else 1)
+
+
+def cmd_reset(a):
+    """Delete the board (a fresh start before a run). Members' terminals are not touched."""
+    core = Core()
+    _, version = load(core)
+    core.call("doc.set", {"name": BOARD, "version": version, "value": None})
+    print(f"board {BOARD} cleared")
+
+
+ESC = "\x1b["
+RGB = {"claude": (217, 119, 87), "codex": (16, 163, 127), "agy": (66, 133, 244)}
+MARK = {"claude": "🔥", "codex": "🌿", "agy": "💧"}
+STATE_ZH = {"working": "工作中", "blocked": "等你處理", "done": "完成", "idle": "待命", "killed": "離開",
+            "gone": "不在", "live": "在線"}
+STATE_RGB = {"working": (230, 170, 40), "blocked": (225, 70, 70), "done": (70, 180, 90), "idle": (140, 140, 140)}
+
+
+def wrap(text, width):
+    """Split by display width: CJK and other wide characters take two columns."""
+    import unicodedata
+    out, line, used = [], "", 0
+    for ch in text.replace("\n", " "):
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if used + w > width:
+            out.append(line)
+            line, used = "", 0
+        line += ch
+        used += w
+    if line:
+        out.append(line)
+    return out
+
+
+def color(rgb, text, bold=False):
+    return f"{ESC}{'1;' if bold else ''}38;2;{rgb[0]};{rgb[1]};{rgb[2]}m{text}{ESC}0m"
+
+
+def cmd_watch(a):
+    """The board, live, in this terminal: redraws whenever the board or a member changes."""
+    core = Core()
+    sys.stdout.write(f"{ESC}?1049h{ESC}?25l")  # alternate screen, hide cursor
+
+    def draw():
+        board, _ = load(core)
+        code, ls = hc("ls", "--json")
+        live = {t["address"]: t for t in (ls.get("terminals") or [])} if isinstance(ls, dict) else {}
+        cols, rows = os.get_terminal_size()
+        out = [color((150, 150, 150), "SWARM 看板  ", True) + color((235, 235, 235), board.get("title") or "（還沒開團）", True), ""]
+        chips = []
+        for name, m in board["members"].items():
+            t = live.get(m.get("terminal")) if m.get("terminal") else None
+            st = "killed" if m.get("state") == "killed" else (t.get("status") or t.get("state")) if t else ("gone" if m.get("terminal") else "live")
+            if st == "live" and t and not t.get("turn") and "rust this folder" in subprocess.run(
+                    ["hc", "read", m["terminal"]], capture_output=True, text=True, timeout=30).stdout:
+                st = "blocked"  # Codex's trust screen reports no status
+            dot = color(STATE_RGB.get(st, (120, 120, 120)), "●")
+            chips.append(f"{dot} {MARK.get(m.get('agent'), '')}{color(RGB.get(m.get('agent'), (220, 220, 220)), name, True)} "
+                         f"{color((140, 140, 140), STATE_ZH.get(st, st))}")
+        out.append("   ".join(chips))
+        out.append(color((80, 80, 80), "─" * cols))
+        lines = []
+        for p in board["posts"]:
+            who = board["members"].get(p["from"], {})
+            head = (color((120, 120, 120), f"#{p['seq']:<3} {p['at'][11:16]} ")
+                    + color(RGB.get(who.get("agent"), (200, 200, 200)), p["from"], True)
+                    + color((120, 120, 120), " → " + (" ".join("@" + n for n in p.get("to", [])) or "大家")))
+            if p.get("done"):
+                head += "  " + color((70, 180, 90), "✔ 完成", True)
+            bad = [f"{n}:{s}" for n, s in (p.get("delivery") or {}).items() if s in ("queued", "blocked", "failed")]
+            if bad:
+                head += "  " + color((225, 70, 70), " ".join(bad))
+            lines.append(head)
+            body = wrap(re.sub(r"^(@[a-z0-9_-]+\s*)+", "", p["text"]).strip(), max(20, cols - 6))
+            if len(body) > 3:  # a long spec would push everything else off screen
+                body = body[:3] + [color((120, 120, 120), f"…（還有 {len(body) - 3} 行，swarm read 看全文）")]
+            lines += ["     " + seg for seg in body]
+            lines.append("")
+        room = max(1, rows - len(out) - 1)
+        out += lines[-room:]  # newest at the bottom, like a chat
+        sys.stdout.write(f"{ESC}H{ESC}2J" + "\n".join(out))
+        sys.stdout.flush()
+
+    try:
+        while True:
+            draw()
+            ev = subprocess.Popen(["hc", "events", "--doc", BOARD, "--label", f"swarm={BOARD}", "--json"],
+                                  stdout=subprocess.PIPE, text=True)
+            try:
+                deadline = time.time() + 15
+                ev.stdout.readline()  # the snapshot
+                while time.time() < deadline:
+                    ready, _, _ = select.select([ev.stdout], [], [], max(0.0, deadline - time.time()))
+                    if not ready:
+                        break
+                    if '"method":"event"' in ev.stdout.readline().replace(" ", ""):
+                        time.sleep(0.2)  # let a burst settle
+                        break
+            finally:
+                ev.kill()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write(f"{ESC}?25h{ESC}?1049l")
+        sys.stdout.flush()
+
+
+def cmd_status(a):
+    core = Core()
+    board, _ = load(core)
+    rows = []
+    for name, m in board["members"].items():
+        state, turn = m.get("state"), None
+        if m.get("terminal") and m.get("state") != "killed":
+            code, info = hc("get", m["terminal"], "--json")
+            st = info.get("status") or {}
+            state = st.get("state") if isinstance(st, dict) and st.get("state") else info.get("state", "gone")
+            if isinstance(st, dict) and st.get("kind"):
+                state += f" ({st.get('kind')}: {st.get('msg', '')})"
+            turn = info.get("turn")
+            if state == "live" and not turn:
+                # Codex's trust screen reports no status: look at the screen itself.
+                screen = subprocess.run(["hc", "read", m["terminal"]], capture_output=True, text=True, timeout=30).stdout
+                if "Trust this folder" in screen or "trust this folder" in screen:
+                    state = "blocked (trust prompt on screen, not reported)"
+        rows.append({"name": name, "agent": m.get("agent"), "role": m.get("role"),
+                     "terminal": m.get("terminal"), "state": state, "turn": turn})
+    if a.json:
+        print(json.dumps({"title": board["title"], "members": rows}, ensure_ascii=False))
+        return
+    print(f"== {board['title'] or BOARD} ==")
+    for r in rows:
+        print(f"{r['name']:<10} {r['agent'] or '':<7} {r['role'] or '':<9} {r['terminal'] or '-':<6} {r['state']}")
+
+
+def cmd_kill(a):
+    core = Core()
+    board, _ = load(core)
+    m = board["members"].get(a.name)
+    if not m:
+        sys.exit(f"swarm: no member {a.name}")
+    expect = getattr(a, "expect_terminal", None)
+    if expect and m.get("terminal") != expect:
+        sys.exit(f"swarm: {a.name} 的終端機已經不是 {expect}（換人了），取消，沒有動他")
+    term = m.get("terminal")
+    if term:
+        hc("kill", term)
+        hc("rm", term)
+        if not terminal_gone(term):  # still there, or not sure: do not mark it gone and do not let anyone take its place
+            sys.exit(f"swarm: 沒能確認 {a.name} 的終端機（{term}）已經關掉，沒有標成離開")
+
+    def change(b):
+        if b["members"][a.name].get("terminal") == term:
+            b["members"][a.name]["state"] = "killed"
+    update(core, change)
+    print(f"{a.name} killed")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="swarm", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd")
+    ap.set_defaults(fn=cmd_start, pm=None, yes=False, no_panel=False, change=False)  # no subcommand: same as `start`
+    if sys.argv[1:2] in (["install"], ["uninstall"]):
+        from installer import main as install_main
+        return install_main(sys.argv[1:])
+    sub.add_parser("install", help="連結 CLI 與技能，選配全域交接規則")
+    sub.add_parser("uninstall", help="移除本安裝器管理的項目")
+    if sys.argv[1:2] == ["handoff"]:
+        from handoff import main as handoff_main
+        return handoff_main(sys.argv[2:], CONFIG, project_root(os.getcwd()).resolve())
+    sub.add_parser("handoff", help="在 Terminal、tmux、Herdr 或 Orca 交接給指定代理")
+    if sys.argv[1:2] == ["insights"]:
+        from insights import main as insights_main
+        return insights_main(sys.argv[2:], CONFIG)
+    sub.add_parser("insights", help="本機調度成效及驗收報告")
+    if sys.argv[1:2] in (["resume"], ["checkpoint"]):
+        from continuation import main as continue_main
+        return continue_main(sys.argv[1:], CONFIG, project_root(os.getcwd()).resolve())
+    sub.add_parser("resume", help="用 ID 回到原代理對話或讀取交接")
+    sub.add_parser("checkpoint", help="保存本機交接摘要")
+    if sys.argv[1:2] == ["route"]:
+        from agent_route import main as route_main
+        return route_main(sys.argv[2:], CONFIG)
+    sub.add_parser("route", help="本機調度建議、額度與驗收紀錄（不派工）")
+    s = sub.add_parser("init")
+    s.add_argument("--title", required=True)
+    s.add_argument("--agent", help="the PM's agent (default: what `swarm` registered, else claude)")
+    s.add_argument("--model", help="the PM's own model, shown on the panel")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_init)
+    s = sub.add_parser("add")
+    s.add_argument("name")
+    s.add_argument("brief")
+    s.add_argument("--agent", choices=sorted(AGENTS), required=True)
+    s.add_argument("--role", required=True)
+    s.add_argument("--model", help="that CLI's name for the model, e.g. claude: opus, sonnet, haiku")
+    s.add_argument("--effort", help="thinking effort (see models.json: claude low…max, codex low…xhigh, agy low…max); ignored with a note if the agent has none")
+    s.add_argument("--cwd")
+    s.add_argument("--readonly", action="store_true",
+                   help="claude only: read tools plus the board and read-only git; anything else waits for the boss")
+    s.add_argument("--cmd", help=argparse.SUPPRESS)  # tests: a stand-in program
+    s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("up", help="start a whole team from teams/NAME.json")
+    s.add_argument("team")
+    s.add_argument("--goal", required=True, help="the task, filled into each member's {goal}")
+    s.add_argument("--cwd")
+    s.add_argument("--with", dest="with_", help="comma-separated optional members to start too, e.g. artist,composer")
+    s.set_defaults(fn=cmd_up)
+    s = sub.add_parser("skills", help="list or manage local skills")
+    s.add_argument("action", nargs="?", default="list", choices=["list","install","enable","disable","remove","restore"])
+    s.add_argument("source", nargs="?")
+    s.add_argument("item", nargs="?")
+    s.add_argument("state", nargs="?", default="active")
+    def skills(args):
+        from skill_store import command
+        command(args)
+    s.set_defaults(fn=skills)
+    s = sub.add_parser("task", help="record a user request on the overview without messaging agents")
+    s.add_argument("title", nargs="?")
+    s.add_argument("--posts", nargs="+", type=int, help="group existing PM assignments")
+    s.add_argument("--done", type=int, help="mark a request complete by ID")
+    from agent_route import ROLES, SIZES, metric_flags
+    s.add_argument("--role", choices=ROLES)
+    s.add_argument("--size", choices=SIZES, default="normal")
+    s.add_argument("--actual", choices=sorted(AGENTS))
+    s.add_argument("--review", choices=[*AGENTS, "self", "none"], default="none")
+    s.add_argument("--qa", choices=("pass", "partial", "failed", "untested"), default="untested")
+    s.add_argument("--rework", action="store_true")
+    metric_flags(s)
+    s.set_defaults(fn=cmd_task)
+    s = sub.add_parser("post")
+    s.add_argument("--task", type=int, help="attach a PM assignment to this request")
+    s.add_argument("text")
+    s.add_argument("--as", dest="as_")
+    s.set_defaults(fn=cmd_post)
+    s = sub.add_parser("read")
+    s.add_argument("--since", type=int, default=0)
+    s.add_argument("--last", type=int)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_read)
+    s = sub.add_parser("wait")
+    s.add_argument("--since", type=int, default=0)
+    s.add_argument("--for", dest="for_")
+    s.add_argument("--version", type=int, help="wake on any write: return once the board is not this version")
+    s.add_argument("--timeout", type=float, default=600)
+    s.add_argument("--any", action="store_true", help="also wake when a member is blocked or ends")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_wait)
+    s = sub.add_parser("watch")
+    s.set_defaults(fn=cmd_watch)
+    s = sub.add_parser("reset")
+    s.set_defaults(fn=cmd_reset)
+    s = sub.add_parser("status")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("start", help="hook this project up, pick the PM, become the PM")
+    s.add_argument("--pm", choices=sorted(AGENTS), help="which agent CLI is the PM (default: the last one, else the first you have)")
+    s.add_argument("--yes", action="store_true", help="hook the project up without asking")
+    s.add_argument("--no-panel", action="store_true", help="don't open the board panel in Herdr")
+    s.add_argument("--change", action="store_true", help="pick this project's PM again")
+    s.add_argument("--cmd", help=argparse.SUPPRESS)  # tests: a stand-in program
+    s.set_defaults(fn=cmd_start)
+    s = sub.add_parser("pm", help="show or change this project's PM (changing ends its current conversation)")
+    s.add_argument("agent", nargs="?", choices=sorted(AGENTS))
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--open", action="store_true", help="start a new PM tab and keep the board")
+    s.add_argument("--expect-terminal", help="only hand off from this PM terminal")
+    s.set_defaults(fn=cmd_pm)
+    s = sub.add_parser("statusline", help="show the PM's context use in the panel (keeps your status line)")
+    s.add_argument("action", choices=["enable", "disable", "status"], nargs="?", default="status")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_statusline)
+    s = sub.add_parser("register", help="put an agent you opened by hand on the board as this project's PM")
+    s.add_argument("--agent", choices=sorted(AGENTS), required=True)
+    s.add_argument("--terminal", help="its hc terminal (default: this one)")
+    s.set_defaults(fn=cmd_register)
+    s = sub.add_parser("adopt", help="make conclave-kit usable from another project")
+    s.add_argument("path")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_adopt)
+    s = sub.add_parser("reopen", help="bring a member back whose terminal was closed")
+    s.add_argument("name")
+    s.add_argument("--expect-terminal", help="only if the member still has this terminal (else nothing is touched)")
+    s.set_defaults(fn=cmd_reopen)
+    s = sub.add_parser("set", help="change a member's model / effort (claude: live; codex, agy: restart)")
+    s.add_argument("name")
+    s.add_argument("--model")
+    s.add_argument("--effort")
+    s.add_argument("--expect-terminal", help="only if the member still has this terminal (else nothing is touched)")
+    s.set_defaults(fn=cmd_set)
+    s = sub.add_parser("models", help="which models you can use and what they suit")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_models)
+    s = sub.add_parser("doctor", help="check what is installed")
+    s.set_defaults(fn=cmd_doctor)
+    s = sub.add_parser("kill")
+    s.add_argument("name")
+    s.add_argument("--expect-terminal", help="only if the member still has this terminal (else nothing is touched)")
+    s.set_defaults(fn=cmd_kill)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,41 @@
+{
+  "members": [
+    {
+      "name": "architect",
+      "agent": "claude",
+      "role": "architect",
+      "model": "opus",
+      "brief": "目標：{goal}。負責資料模型、API 設計和核心邏輯。檔案範圍照 PM 的分工貼文。"
+    },
+    {
+      "name": "implementer",
+      "agent": "claude",
+      "role": "implementer",
+      "model": "sonnet",
+      "brief": "目標：{goal}。負責 API 端點、測試和一般功能，跟 architect 約好介面。檔案範圍照 PM 的分工貼文。"
+    },
+    {
+      "name": "reviewer",
+      "agent": "claude",
+      "role": "reviewer",
+      "model": "sonnet",
+      "brief": "目標：{goal}。審查邏輯、安全（驗證、權限、機密）和測試，只審不改。",
+      "readonly": true
+    },
+    {
+      "name": "artist",
+      "agent": "codex",
+      "role": "artist",
+      "optional": true,
+      "brief": "目標：{goal}。只產圖片素材，規格和資料夾照 PM 的分工貼文，先給一張樣本確認風格。"
+    },
+    {
+      "name": "composer",
+      "agent": "claude",
+      "role": "composer",
+      "model": "haiku",
+      "optional": true,
+      "brief": "目標：{goal}。只產音樂和音效，規格和資料夾照 PM 的分工貼文，先給一段樣本確認風格。"
+    }
+  ]
+}

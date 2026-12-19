@@ -1,0 +1,1128 @@
+#!/usr/bin/python3
+"""Local advisory routing. Never launches an agent or records request text."""
+
+import subprocess
+import argparse, datetime as dt, errno, fcntl, json, os, re, secrets, shutil, stat, sys, tempfile, time
+from pathlib import Path
+
+HOME = Path.home()
+STATE_ENV = os.environ.get("AGENT_ROUTE_STATE")
+# Records must outlive reboots: the panel and `stats` read up to 30 days back.
+ROOT = Path(STATE_ENV) if STATE_ENV else HOME / ".local/state/agent-route"
+LEGACY_ROOT = Path(tempfile.gettempdir()) / ("agent-route-" + str(os.getuid()))
+RECORD = re.compile(r"[0-9a-f]{12}\.(json|done|[a-z][a-z0-9_-]{0,63}\.fail)|[a-z][a-z0-9_-]{0,63}\.pause")
+NAMES = ("codex", "claude", "gemini")
+ROLES = {
+    "code": "codex claude gemini",
+    "architecture": "codex claude gemini",
+    "visual": "gemini claude codex",
+    "video": "gemini codex claude",
+    "design": "claude codex gemini",
+    "story": "claude gemini codex",
+    "review": "claude codex gemini",
+    "tests": "codex gemini claude",
+    "docs": "gemini claude codex",
+}
+CONFIG = HOME / ".local/share/agent-route/pool.json"
+SAFE = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,149}")
+PROVIDERS = {"anthropic", "openai", "google"}
+
+
+def read_json(p, default):
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, value):
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+        json.dump(value, f, ensure_ascii=False, indent=2)
+    os.replace(f.name, path)
+
+
+def publish(src, target):
+    """Move src to target without ever overwriting target. Returns False when target already exists."""
+    if os.path.lexists(target):
+        return False
+    try:
+        os.rename(src, target)  # atomic on one volume; does not follow symlinks
+        return True
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".migrate.")
+    try:
+        with os.fdopen(fd, "wb") as out, src.open("rb") as inp:
+            shutil.copyfileobj(inp, out)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(tmp, target)  # fails instead of overwriting
+        except FileExistsError:
+            return False
+    finally:
+        os.unlink(tmp)
+    src.unlink()
+    return True
+
+
+def migrate():
+    """Move records left in the old temp directory (before 2026-12-19) to ROOT.
+
+    Only record-shaped regular files are moved; anything else, and any record whose name
+    already exists in ROOT, is left where it is. Files touched in the last few seconds are
+    skipped so a writer that is still running is not cut off.
+    """
+    old = LEGACY_ROOT
+    if STATE_ENV or old.is_symlink() or not old.is_dir() or old.stat().st_uid != os.getuid():
+        return
+    with (ROOT / ".migrate.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        now = time.time()
+        for f in list(old.iterdir()):
+            try:
+                st = f.lstat()
+            except FileNotFoundError:
+                continue  # another process moved it
+            if not RECORD.fullmatch(f.name) or not stat.S_ISREG(st.st_mode) or now - st.st_mtime < 5:
+                continue
+            try:
+                publish(f, ROOT / f.name)
+            except FileNotFoundError:
+                continue
+        try:
+            old.rmdir()  # only succeeds once nothing is left behind
+        except OSError:
+            pass
+
+
+def records(days):
+    """Every routing record of the last `days` days, newest first, with its closing report and failures."""
+    cutoff = time.time() - days * 86400
+    out = []
+    for path in ROOT.glob("????????????.json"):
+        if not re.fullmatch("[0-9a-f]{12}", path.stem):
+            continue
+        d = read_json(path, None)
+        if not isinstance(d, dict) or type(d.get("ts")) is not int or d["ts"] < cutoff:
+            continue
+        # Each field is checked on its own: one odd record must not hide the rest.
+        row = {k: text(d.get(k)) for k in ("id", "host", "role", "size", "project", "source")}
+        row["ts"] = d["ts"]
+        row["public"] = d.get("public") is True
+        row["plan"] = strings(d.get("plan"))
+        sess = d.get("session")
+        if isinstance(sess, dict):
+            row["session"] = {k: text(sess.get(k)) for k in ("id", "transcript")}
+        done = path.with_suffix(".done")
+        r = read_json(done, None) if done.exists() else None
+        row["done"] = None
+        if isinstance(r, dict) and text(r.get("actual")):
+            row["done"] = dict(
+                actual=text(r.get("actual")),
+                qa=text(r.get("qa")),
+                review=text(r.get("review")) or "none",
+                rework=r.get("rework") is True,
+                dispatch=strings(r.get("dispatch")),
+                at=int(done.stat().st_mtime),
+            )
+        row["fails"] = []
+        for f in sorted(path.parent.glob(path.stem + ".*.fail")):
+            x = read_json(f, None)
+            if not isinstance(x, dict) or not text(x.get("agent")):
+                continue
+            at = x.get("at")
+            row["fails"].append(dict(
+                agent=text(x.get("agent")),
+                reason=text(x.get("reason")),
+                dispatch=text(x.get("dispatch")),
+                at=at if isinstance(at, (int, float)) and not isinstance(at, bool) else None,
+            ))
+        out.append(row)
+    out.sort(key=lambda r: r["ts"], reverse=True)
+    return out
+
+
+def text(v):
+    return v[:200] if isinstance(v, str) and v else None
+
+
+def strings(v):
+    return [x[:200] for x in v if isinstance(x, str) and x] if isinstance(v, list) else []
+
+
+def orca_dispatches():
+    """Orca's last 100 local worker dispatches by ID. Orca does not say which agent ran each one."""
+    try:
+        result = subprocess.run(
+            [cli(), "orchestration", "worker-list", "--environment", "local",
+             "--json", "--limit", "100", "--full"],
+            timeout=15,
+            capture_output=True,
+        )
+        response = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return None, type(e).__name__
+    if not isinstance(response, dict) or not response.get("ok"):
+        return None, "Orca 查詢失敗"
+    result = response.get("result")
+    workers = result.get("workers") if isinstance(result, dict) else None
+    if not isinstance(workers, list):
+        return None, "Orca 回覆格式無法辨識"
+    rows = {}
+    for w in workers:
+        if isinstance(w, dict) and isinstance(w.get("dispatchId"), str):
+            rows[w["dispatchId"]] = dict(
+                status=w.get("dispatchStatus"),
+                worker=w.get("workerState"),
+                task=w.get("taskId"),
+                run=w.get("runId"),
+            )
+    return rows, None
+
+
+def iso_ts(v):
+    if not isinstance(v, str):
+        return None
+    try:
+        return dt.datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def blank_usage(source):
+    return dict(input=0, cached=0, output=0, total=0, models=[], source=source)
+
+
+def jsonl(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict):
+                    yield e
+    except OSError:
+        return
+
+
+def claude_usage(path, start=None, end=None):
+    """Sum assistant usage in a Claude Code transcript, once per message ID, within [start, end)."""
+    u = blank_usage("claude")
+    seen = set()
+    for e in jsonl(path):
+        m = e.get("message")
+        if e.get("type") != "assistant" or not isinstance(m, dict) or not isinstance(m.get("usage"), dict):
+            continue
+        at = iso_ts(e.get("timestamp"))
+        if (start is not None and (at is None or at < start)) or (end is not None and at is not None and at >= end):
+            continue
+        key = m.get("id") or e.get("requestId") or e.get("uuid")
+        if key in seen:
+            continue
+        seen.add(key)
+        x = m["usage"]
+        n = lambda k: x.get(k) if isinstance(x.get(k), int) else 0
+        u["input"] += n("input_tokens") + n("cache_creation_input_tokens")
+        u["cached"] += n("cache_read_input_tokens")
+        u["output"] += n("output_tokens")
+        if isinstance(m.get("model"), str) and m["model"] not in u["models"]:
+            u["models"].append(m["model"][:80])
+    u["total"] = u["input"] + u["cached"] + u["output"]
+    return u if seen else None
+
+
+def codex_usage(path, start=None, end=None):
+    """Codex logs running totals; the window's usage is the last total in it minus the last one before it."""
+    before = after = None
+    model = None
+    for e in jsonl(path):
+        p = e.get("payload")
+        if not isinstance(p, dict):
+            continue
+        if e.get("type") == "turn_context" and isinstance(p.get("model"), str):
+            model = p["model"][:80]
+        info = p.get("info") if p.get("type") == "token_count" else None
+        total = info.get("total_token_usage") if isinstance(info, dict) else None
+        if not isinstance(total, dict):
+            continue
+        at = iso_ts(e.get("timestamp"))
+        if start is not None and at is not None and at < start:
+            before = total
+        elif end is None or at is None or at < end:
+            after = total
+    if after is None:
+        return None
+    n = lambda d, k: d.get(k) if d and isinstance(d.get(k), int) else 0
+    u = blank_usage("codex")
+    cached = n(after, "cached_input_tokens") - n(before, "cached_input_tokens")
+    u["cached"] = max(0, cached)
+    u["input"] = max(0, n(after, "input_tokens") - n(before, "input_tokens") - u["cached"])
+    u["output"] = max(0, n(after, "output_tokens") - n(before, "output_tokens"))
+    u["total"] = u["input"] + u["cached"] + u["output"]
+    if model:
+        u["models"] = [model]
+    return u
+
+
+def transcript_usage(path, start=None, end=None):
+    path = Path(path)
+    if path.is_relative_to(HOME / ".codex/sessions"):
+        return codex_usage(path, start, end)
+    return claude_usage(path, start, end)
+
+
+OPENCODE_DBS = (("opencode", HOME / ".local/share/opencode/opencode.db"), ("kilo", HOME / ".local/share/kilo/kilo.db"))
+# Kilo stores "modelID"; OpenCode 2 stores "model":{"id":..., "providerID":...}.
+MODEL_ID = re.compile(r'"modelID"\s*:\s*"([^"]{1,80})"|"model"\s*:\s*\{\s*"id"\s*:\s*"([^"]{1,80})"')
+
+
+def opencode_usage(dispatch_id, agent=None):
+    """OpenCode and Kilo keep per-session totals and cost in SQLite; find the session whose prompt names the dispatch."""
+    import sqlite3
+
+    for source, db in OPENCODE_DBS:
+        if not db.is_file():
+            continue
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+        except sqlite3.Error:
+            continue
+        try:
+            tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+            stable = "session_v2" if "session_v2" in tables else "session"
+            msgs = [t for t in ("session_message", "part", "message") if t in tables]
+            if stable not in tables or not msgs:
+                continue
+            sid = None
+            for t in msgs:
+                row = con.execute(f"select session_id from {t} where instr(data, ?) > 0 limit 1", (dispatch_id,)).fetchone()
+                if row:
+                    sid = row[0]
+                    break
+            if not sid:
+                continue
+            row = con.execute(
+                f"select cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write from {stable} where id=?",
+                (sid,),
+            ).fetchone()
+            if not row:
+                continue
+            models = []
+            for t in msgs:
+                for (data,) in con.execute(f"select data from {t} where session_id=? and instr(data, 'odel') > 0", (sid,)):
+                    for m in (a or b for a, b in MODEL_ID.findall(data or "")):
+                        if m not in models:
+                            models.append(m)
+        except sqlite3.Error:
+            continue
+        finally:
+            con.close()
+        n = lambda v: v if isinstance(v, int) and v > 0 else 0
+        cost, t_in, t_out, t_reason, t_read, t_write = row
+        label = agent if source == "opencode" and isinstance(agent, str) and agent.startswith("opencode") else source
+        u = blank_usage(label)
+        u["input"] = n(t_in) + n(t_write)
+        u["cached"] = n(t_read)
+        u["output"] = n(t_out) + n(t_reason)
+        u["total"] = u["input"] + u["cached"] + u["output"]
+        u["models"] = models[:4]
+        u["cost"] = float(cost) if isinstance(cost, (int, float)) else None
+        return u
+    return None
+
+
+def dispatch_usage(dispatch_id, since, agent=None):
+    """A worker's whole session: the transcript whose dispatch preamble names this ID."""
+    if agent in ("opencode", "opencode2", "kilo"):
+        return opencode_usage(dispatch_id, agent)
+    needle = dispatch_id.encode()
+    roots = [(HOME / ".codex/sessions", "rollout-*.jsonl"), (HOME / ".claude/projects", "*.jsonl")]
+    for root, pattern in roots:
+        if not root.is_dir():
+            continue
+        for f in root.rglob(pattern):
+            try:
+                if f.stat().st_mtime < since or f.stat().st_size > 64 * 1024 * 1024:
+                    continue
+                with f.open("rb") as h:
+                    head = h.read(2 * 1024 * 1024)  # the preamble is in the first prompt
+            except OSError:
+                continue
+            if needle in head:
+                return transcript_usage(f)
+    return opencode_usage(dispatch_id, agent)
+
+
+def attach_tokens(rows):
+    """Token use per record: the receiving assistant's turn, plus each reported dispatch.
+
+    Finished turns and settled dispatches are cached in tokens.json, so a transcript is read once.
+    """
+    cache_path = ROOT / "tokens.json"
+    cache = read_json(cache_path, {})
+    if not isinstance(cache, dict):
+        cache = {}
+    changed = False
+    now = time.time()
+    by_session = {}
+    for r in rows:
+        sid = (r.get("session") or {}).get("id")
+        if sid:
+            by_session.setdefault(sid, []).append(r["ts"])
+    for r in rows:
+        tokens = dict(host=None, dispatch={})
+        sess = r.pop("session", None) or {}
+        transcript = sess.get("transcript")
+        if transcript:
+            later = [t for t in by_session.get(sess.get("id"), []) if t > r["ts"]]
+            end = min(later) if later else None
+            key = "turn:" + r["id"]
+            if key in cache:
+                tokens["host"] = cache[key]
+            else:
+                tokens["host"] = transcript_usage(transcript, r["ts"], end)
+                # A turn is final once the next prompt arrived, or after an idle hour.
+                if tokens["host"] and (end is not None or now - r["ts"] > 3600):
+                    cache[key] = tokens["host"]
+                    changed = True
+        for d in (r.get("done") or {}).get("dispatch") or []:
+            key = "dispatch:" + d
+            if key in cache:
+                tokens["dispatch"][d] = cache[key]
+                continue
+            u = dispatch_usage(d, r["ts"] - 60, (r.get("done") or {}).get("actual"))
+            tokens["dispatch"][d] = u
+            if u and r.get("done") and now - r["done"]["at"] > 600:
+                cache[key] = u
+                changed = True
+        r["tokens"] = tokens
+    if changed:
+        write_json(cache_path, cache)
+
+
+def history_json(days, verify):
+    rows = records(days)
+    attach_tokens(rows)
+    out = dict(schema="agent-route.history/1", generatedAt=int(time.time()), days=days, records=rows)
+    if verify:
+        found, error = orca_dispatches()
+        linked = {x for r in rows for x in ((r["done"] or {}).get("dispatch") or [])}
+        linked |= {f["dispatch"] for r in rows for f in r["fails"] if isinstance(f.get("dispatch"), str)}
+        out["orca"] = dict(
+            checked=found is not None,
+            error=error,
+            dispatches={k: v for k, v in (found or {}).items() if k in linked},
+            unlinked=sorted(k for k in (found or {}) if k not in linked),
+        )
+    return out
+
+
+def cli():
+    return os.getenv("ORCA_CLI_COMMAND") or (
+        "orca-dev" if os.getenv("ORCA_DEV_REPO_ROOT") else "orca"
+    )
+
+
+def inventory(force=False):
+    path = ROOT / "inventory.json"
+    cache = read_json(path, {})
+    now = time.time()
+    if force or now - cache.get("at", 0) > 600:
+        try:
+            r = subprocess.run(
+                [cli(), "agent", "installed", "--environment", "local", "--json"],
+                capture_output=True,
+                timeout=5 if force else 1.2,
+            )
+            reply = json.loads(r.stdout)
+            if not reply.get("ok"):
+                raise ValueError()
+            ids = [
+                a["id"] for a in reply["result"]["agents"] if SAFE.fullmatch(a["id"])
+            ]
+            cache = {"at": now, "ids": ids}
+            write_json(path, cache)
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            if force:
+                print("Orca 查詢失敗，僅使用未過期快取", file=sys.stderr)
+    return (
+        cache.get("ids", []) if 0 <= now - cache.get("at", 0) < 3600 else []
+    ), cache.get("at", 0)
+
+
+def check_profile(name, p, cwd):
+    if not p.get("enabled"):
+        return "候補"
+    if p.get("cost") not in ("free", "local"):
+        return "費用未確認"
+    if not MODEL.fullmatch(p.get("model", "")):
+        return "模型未指定"
+    if not shutil.which(p.get("executable", name)):
+        return "CLI 未找到"
+    if name in ("kilo", "opencode2"):
+        family = "kilo" if name == "kilo" else "opencode"
+        if any(
+            k in os.environ
+            for k in [
+                "XDG_CONFIG_HOME",
+                "OPENCODE_CONFIG",
+                "OPENCODE_CONFIG_DIR",
+                "OPENCODE_CONFIG_CONTENT",
+                "KILO_CONFIG",
+                "KILO_CONFIG_DIR",
+                "KILO_CONFIG_CONTENT",
+            ]
+        ):
+            return "有設定覆寫"
+        root = Path(cwd).resolve()
+        for base in (root, *root.parents):
+            if any(
+                (base / f).exists()
+                for f in (family + ".json", family + ".jsonc", "." + family)
+            ):
+                return "需檢查專案覆寫"
+        fn = "kilo/kilo.jsonc" if name == "kilo" else "opencode/opencode.json"
+        data = read_json(HOME / ".config" / fn, {})
+        if not isinstance(data, dict) or data.get("model") != p["model"]:
+            return "預設模型不符"
+        if name == "kilo":
+            denied = set(data.get("disabled_providers", []))
+            if data.get("small_model") != p["model"] or not p["model"].endswith(
+                "/free"
+            ):
+                return "副模型或免費設定不符"
+        else:
+            denied = {
+                a.get("resource")
+                for a in data.get("policies", [])
+                if a.get("action") == "provider.use" and a.get("effect") == "deny"
+            }
+            if (
+                not p["model"].endswith("-free")
+                or data.get("small_model", p["model"]) != p["model"]
+            ):
+                return "免費設定不符"
+        if not PROVIDERS <= denied:
+            return "付費來源未完整封鎖"
+    return "可候選"
+
+
+def events():
+    for f in ROOT.glob("????????????.done"):
+        r = read_json(f, {})
+        task = read_json(f.with_suffix(".json"), {})
+        if r.get("actual") and task and r.get("qa") != "untested":
+            yield dict(
+                agent=r["actual"],
+                role=task["role"],
+                qa=r["qa"],
+                rework=r.get("rework", False),
+                seconds=max(0, int(f.stat().st_mtime) - task["ts"]),
+                at=f.stat().st_mtime,
+                model=task.get("models", {}).get(r["actual"]),
+            )
+    for f in ROOT.glob("????????????.*.fail"):
+        r = read_json(f, {})
+        if "agent" in r:
+            yield r
+
+
+def history():
+    h = {}
+    for r in events():
+        if time.time() - r["at"] > 30 * 86400:
+            continue
+        k = (r["agent"], r.get("model"), r["role"])
+        a = h.setdefault(k, [0, 0, 0, 0])
+        a[0] += 1
+        a[1] += r["qa"] == "pass"
+        a[2] += int(r.get("rework", False))
+        a[3] += r["seconds"]
+    return h
+
+
+def pool(cwd, force=False):
+    ids, at = inventory(force)
+    profiles = read_json(CONFIG, {})
+    rows = {}
+    for name in sorted(set(ids) | set(profiles)):
+        if name in NAMES or not SAFE.fullmatch(name):
+            continue
+        p = profiles.get(name, {})
+        try:
+            state = check_profile(name, p, cwd) if p else "待登記"
+        except (TypeError, ValueError, AttributeError, OSError):
+            state = "設定錯誤"
+        if name not in ids:
+            state = "未偵測"
+        until = read_json(ROOT / (name + ".pause"), {}).get("until", 0)
+        if until > time.time():
+            state = "冷卻至" + time.strftime("%H:%M", time.localtime(until))
+        rows[name] = {**p, "state": state}
+    return rows, at, ids
+
+
+def options(rows, role, size):
+    if (
+        size not in ("small", "normal")
+        or (role == "code" and size != "small")
+        or role not in ("code", "docs", "tests", "review")
+    ):
+        return []
+    h = history()
+
+    def rank(n):
+        a, b, c, s = h.get((n, rows[n]["model"], role), [0, 0, 0, 0])
+        return (-(b + 2 - c) / (a + 3), s / max(1, a), n != "opencode2", n)
+
+    return sorted(
+        [
+            n
+            for n, p in rows.items()
+            if p["state"] == "可候選" and role in p.get("roles", [])
+        ],
+        key=rank,
+    )
+
+
+def display(force=False):
+    rows, at, ids = pool(os.getcwd(), force)
+    print(
+        "Orca",
+        len(ids),
+        "個入口",
+        time.strftime("%m/%d %H:%M", time.localtime(at)) if at else "尚無快取",
+        "｜可候選不代表尚有額度",
+    )
+    for name, p in rows.items():
+        print(
+            name,
+            p["state"],
+            p.get("cost", "?"),
+            p.get("model", ""),
+            ",".join(p.get("roles", [])),
+            p.get("note", ""),
+        )
+    print("登記檔", CONFIG)
+
+
+def public_hint(d):
+    names = d.get("candidates", [])
+    return (
+        ("｜僅公開低風險可用 " + " → ".join(n + "@" + d["models"][n] for n in names))
+        if names
+        else ""
+    )
+
+
+def failure(args, ap):
+    path = path_for(args.id)
+    task = json.loads(path.read_text())
+    agent = args.agent
+    if agent not in task.get("candidates", []) or path.with_suffix(".done").exists():
+        ap.error("not an open candidate")
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{3,140}", args.dispatch):
+        ap.error("invalid dispatch ID")
+    record = dict(
+        agent=agent,
+        model=task["models"][agent],
+        at=time.time(),
+        seconds=max(0, int(time.time()) - task["ts"]),
+        role=task["role"],
+        qa="failed",
+        reason=args.reason,
+        dispatch=args.dispatch,
+    )
+    with path.with_suffix("." + agent + ".fail").open("x") as f:
+        json.dump(record, f)
+    write_json(
+        ROOT / (agent + ".pause"),
+        dict(until=time.time() + (3600 if args.reason == "quota" else 900)),
+    )
+    rows, _, _ = pool(os.getcwd())
+    valid = options(rows, task["role"], task["size"])
+    nexts = [
+        n
+        for n in task["candidates"]
+        if n in valid
+        and task["models"][n] == rows[n]["model"]
+        and not path.with_suffix("." + n + ".fail").exists()
+    ]
+    print(
+        "僅建議，請先確認前一工作已停止。下一順位",
+        nexts[0] + "@" + task["models"][nexts[0]]
+        if nexts
+        else "原助手自驗，不自動切到計費模型",
+    )
+
+
+def timestamp(x):
+    if isinstance(x, (int, float)):
+        return x
+    try:
+        return dt.datetime.fromisoformat(str(x).replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError):
+        return 0
+
+
+def codex():
+    # Inspect only recent token_count rows, never emit or store conversation data.
+    best = (0, {})
+    base = HOME / ".codex/sessions"
+    for delta in (0, 1):
+        folder = base / (dt.date.today() - dt.timedelta(days=delta)).strftime(
+            "%Y/%m/%d"
+        )
+        files = sorted(
+            folder.glob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True
+        )
+        for p in files[:6]:
+            if time.time() - p.stat().st_mtime > 1800:
+                continue
+            with p.open("rb") as f:
+                f.seek(max(0, p.stat().st_size - 512000))
+                rows = f.readlines()
+            for row in reversed(rows):
+                if b'"rate_limits":{' not in row or b'"token_count"' not in row:
+                    continue
+                try:
+                    event = json.loads(row)
+                except ValueError:
+                    continue
+                if event.get("type") != "event_msg":
+                    continue
+                data = event.get("payload", {})
+                r = data.get("rate_limits") or {}
+                if data.get("type") != "token_count" or r.get("limit_id") != "codex":
+                    continue
+                t = timestamp(event.get("timestamp"))
+                if t > best[0]:
+                    best = t, r
+                break
+    return best
+
+
+def quota(name, now):
+    result = {"available": bool(shutil.which(name)), "windows": []}
+    try:
+        if name == "codex":
+            t, data = codex()
+            keys = ("primary", "secondary")
+        elif name == "claude":
+            p = HOME / ".claude/rate_limits_cache.json"
+            t, data = p.stat().st_mtime, json.loads(p.read_text())["rate_limits"]
+            keys = ("five_hour", "seven_day")
+        else:
+            return result
+        if not 0 <= now - t <= 1800:
+            return result
+        for key in keys:
+            item = data.get(key) or {}
+            used = item.get("used_percent", item.get("used_percentage"))
+            reset = timestamp(item.get("resets_at") or item.get("reset_at"))
+            if (
+                isinstance(used, (int, float))
+                and 0 <= used <= 100
+                and (not reset or reset > now)
+            ):
+                result["windows"].append([key, round(100 - used, 1), reset])
+        if result["windows"]:
+            result["asof"] = int(t)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return result
+
+
+def choose(role, size, host, limits, now):
+    def score(n):
+        w = limits[n]["windows"]
+        if not limits[n]["available"]:
+            return -100
+        if not w:
+            return 0
+        left = min(x[1] for x in w)
+        if left <= 5:
+            return -100
+        tier = 4 if left >= 70 else 3 if left >= 40 else 2 if left >= 20 else 1
+        if all(0 < x[2] - now <= 1800 for x in w if x[1] < 40) and left < 40:
+            tier += 1
+        return tier
+
+    def order(kind):
+        return sorted(
+            (
+                n
+                for n in ROLES[kind].split()
+                if score(n) >= (1 if size == "critical" else 2)
+            ),
+            key=lambda n: -score(n),
+        )
+
+    ready = order(role)
+    if size == "small" and score(host) >= 0:
+        return [host]
+    if not ready:
+        return [host] if score(host) >= 0 else []
+    plan = [ready[0]]
+    if size in ("large", "critical"):
+        plan.extend(n for n in order("review") if n not in plan)
+    return plan[: {"small": 1, "normal": 1, "large": 2, "critical": 3}[size]]
+
+
+def summary(d):
+    parts = []
+    for name, info in d["quota"].items():
+        values = []
+        for key, pct, reset in info["windows"]:
+            label = {
+                "primary": "短",
+                "secondary": "長",
+                "five_hour": "5h",
+                "seven_day": "週",
+            }[key]
+            values.append(
+                label
+                + str(pct)
+                + "%"
+                + (
+                    "↻" + time.strftime("%m/%d-%H:%M", time.localtime(reset))
+                    if reset
+                    else ""
+                )
+            )
+        parts.append(
+            name
+            + " "
+            + ("/".join(values) or "未知")
+            + (" (CLI未定位)" if not info["available"] else "")
+        )
+    return "剩餘估計 " + "｜".join(parts)
+
+
+def classify(prompt):
+    role = "code"
+    for k, pat in [
+        ("video", "影片|video"),
+        ("visual", "美術|畫面|視覺|UI|visual"),
+        ("story", "劇情|文案|故事"),
+        ("review", "審查|review"),
+        ("architecture", "架構|重構"),
+        ("design", "手感|玩法|戰鬥設計"),
+        ("tests", "測試|除錯|debug"),
+        ("docs", "文件|README|整理|錯字|typo|翻譯|格式轉換"),
+    ]:
+        if re.search(pat, prompt, re.I):
+            role = k
+            break
+    size = "normal"
+    if re.search("正式發布|全面重構|重大改版|production release", prompt, re.I):
+        size = "critical"
+    elif re.search("重構|跨模組|完整實作|新增功能|refactor|平行開發", prompt, re.I):
+        size = "large"
+    elif re.search("錯字|小改|typo|改字", prompt, re.I):
+        size = "small"
+    return role, size
+
+
+def plan(host, role, size, source, cwd, public=False, session=None):
+    now = time.time()
+    q = {n: quota(n, now) for n in NAMES}
+    d = dict(
+        id=secrets.token_hex(6),
+        ts=int(now),
+        host=host,
+        role=role,
+        size=size,
+        project=re.sub(r"[^\w. -]", "_", Path(cwd).name[:60]),
+        source=source,
+        quota=q,
+        plan=choose(role, size, host, q, now),
+    )
+    rows, at, ids = pool(cwd)
+    d["candidates"] = options(rows, role, size)
+    d["models"] = {n: rows[n]["model"] for n in d["candidates"]}
+    d["public"] = public
+    if session:
+        d["session"] = session
+    if public and d["candidates"]:
+        d["plan"] = [d["candidates"][0]]
+    path = ROOT / (d["id"] + ".json")
+    with path.open("x") as f:
+        json.dump(d, f)
+    return d
+
+
+def line(d):
+    return "{} {} {} {} {} {}/{} 建議 {}".format(
+        time.strftime("%m/%d %H:%M:%S", time.localtime(d["ts"])),
+        d["id"],
+        d["project"],
+        d["source"],
+        d["host"],
+        d["role"],
+        d["size"],
+        " → ".join(d["plan"]) or "暫停新增派工",
+    ) + public_hint(d)
+
+
+def hook(host):
+    req = json.load(sys.stdin)
+    p = req.get("prompt", "")
+    if not isinstance(p, str) or not p or ("Dispatch ID" in p and "Task ID" in p):
+        return {}
+    role, size = classify(p)
+    d = plan(host, role, size, "hook", req.get("cwd") or os.getcwd(), session=session_of(req))
+    text = (
+        "調度 "
+        + d["id"]
+        + " "
+        + role
+        + "/"
+        + size
+        + " 建議 "
+        + (",".join(d["plan"]) or "暫停新增派工")
+        + public_hint(d)
+        + "。"
+        + summary(d)
+        + "。僅為建議。工程任務依全域調度規範結案，非工程問答略過。"
+    )
+    out = {"additionalContext": text}
+    if host != "gemini":
+        out["hookEventName"] = "UserPromptSubmit"
+    return {"hookSpecificOutput": out}
+
+
+SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{7,80}")
+TRANSCRIPT_ROOTS = (HOME / ".claude/projects", HOME / ".codex/sessions")
+
+
+def session_of(req):
+    """The hook's session ID and transcript path; nothing from the conversation itself."""
+    sid = req.get("session_id")
+    path = req.get("transcript_path")
+    out = {}
+    if isinstance(sid, str) and SESSION.fullmatch(sid):
+        out["id"] = sid
+    if isinstance(path, str) and path.endswith(".jsonl"):
+        real = Path(path).expanduser().resolve()
+        if any(real.is_relative_to(r.resolve()) for r in TRANSCRIPT_ROOTS if r.exists()):
+            out["transcript"] = str(real)
+    return out or None
+
+
+def path_for(key):
+    if not re.fullmatch("[0-9a-f]{12}", key):
+        raise ValueError("invalid route id")
+    return ROOT / (key + ".json")
+
+
+def show(path):
+    d = json.loads(path.read_text())
+    print(line(d))
+    for f in path.parent.glob(path.stem + ".*.fail"):
+        r = read_json(f, {})
+        print("  已回報失敗", r.get("agent"), r.get("reason"), r.get("dispatch"))
+    done = path.with_suffix(".done")
+    if done.exists():
+        r = json.loads(done.read_text())
+        print(
+            "  回報執行",
+            r["actual"],
+            "驗收",
+            r["qa"],
+            "複核",
+            r["review"],
+            "Orca Dispatch ID",
+            r["dispatch"] or "無",
+        )
+    else:
+        print("  無結案回報，不能認定已派工或驗收")
+    return d
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd")
+    for cmd in ["hook", "begin"]:
+        c = sub.add_parser(cmd)
+        c.add_argument("host", choices=NAMES)
+        if cmd == "begin":
+            c.add_argument("role", choices=ROLES)
+            c.add_argument("size", choices=["small", "normal", "large", "critical"])
+            c.add_argument(
+                "--public", action="store_true", help="public, low-risk tasks only"
+            )
+    c = sub.add_parser("pool")
+    c.add_argument("--refresh", action="store_true")
+    sub.add_parser("stats")
+    c = sub.add_parser("fail")
+    c.add_argument("id")
+    c.add_argument("agent")
+    c.add_argument("reason", choices=["quota", "error", "quality"])
+    c.add_argument("--dispatch", required=True)
+    c = sub.add_parser("done")
+    c.add_argument("--rework", action="store_true")
+    c.add_argument("id")
+    c.add_argument("actual")
+    c.add_argument("qa", choices=["pass", "partial", "failed", "untested"])
+    c.add_argument("--review", default="none")
+    c.add_argument("--dispatch", action="append", default=[])
+    sub.add_parser("status")
+    c = sub.add_parser("history")
+    c.add_argument("--days", type=int, default=30, choices=range(1, 31), metavar="1-30")
+    c.add_argument("--verify", action="store_true", help="look up reported dispatch IDs in Orca")
+    c.add_argument("--json", action="store_true", help="accepted for clarity; output is always JSON")
+    c = sub.add_parser("verify")
+    c.add_argument("id")
+    c = sub.add_parser("show")
+    c.add_argument("id")
+    args = ap.parse_args()
+    if args.cmd == "pool":
+        display(args.refresh)
+        return
+    if args.cmd == "stats":
+        print(
+            "近 30 天自報｜代理、模型、工作、件數、通過率、返工率、平均經過秒數（含等待）"
+        )
+        for (agent, model, role), (a, b, c, s) in history().items():
+            print(
+                agent,
+                model or "-",
+                role,
+                a,
+                format(b / a, ".0%"),
+                format(c / a, ".0%"),
+                round(s / a),
+            )
+        return
+    if args.cmd == "history":
+        print(json.dumps(history_json(args.days, args.verify), ensure_ascii=False))
+        return
+    if args.cmd == "fail":
+        failure(args, ap)
+        return
+    if args.cmd == "hook":
+        for old in ROOT.glob("????????????.json"):
+            if (
+                re.fullmatch("[0-9a-f]{12}", old.stem)
+                and time.time() - old.stat().st_mtime > 30 * 86400
+            ):
+                old.with_suffix(".done").unlink(missing_ok=True)
+                for f in ROOT.glob(old.stem + ".*.fail"):
+                    f.unlink(missing_ok=True)
+                old.unlink(missing_ok=True)
+        print(json.dumps(hook(args.host)))
+        return
+    if args.cmd == "begin":
+        d = plan(args.host, args.role, args.size, "manual", os.getcwd(), args.public)
+        print(line(d))
+        print(summary(d))
+        return
+    if args.cmd == "done":
+        path = path_for(args.id)
+        d = json.loads(path.read_text())
+        if any(not re.fullmatch(r"[\w.:-]{3,140}", x) for x in args.dispatch):
+            ap.error("invalid dispatch ID")
+        valid = set(NAMES) | set(d.get("candidates", []))
+        if args.actual not in valid or args.review not in valid | {"self", "none"}:
+            ap.error("unregistered agent for this task")
+        if any(
+            path.with_suffix("." + n + ".fail").exists()
+            for n in [args.actual, args.review]
+        ):
+            ap.error("agent already failed")
+        if args.review == args.actual:
+            ap.error("use self for same provider")
+        if (args.actual != d["host"] or args.review in valid) and not args.dispatch:
+            ap.error("external work needs a dispatch ID")
+        with path.with_suffix(".done").open("x") as f:
+            json.dump(vars(args), f)
+        show(path)
+        return
+    if args.cmd == "verify":
+        path = path_for(args.id)
+        show(path)
+        ids = read_json(path.with_suffix(".done"), {}).get("dispatch", [])
+        ids.extend(
+            read_json(f, {})["dispatch"]
+            for f in path.parent.glob(path.stem + ".*.fail")
+        )
+        if not ids:
+            print("本筆未回報 Orca 派工")
+            return
+        cli = os.getenv("ORCA_CLI_COMMAND") or (
+            "orca-dev" if os.getenv("ORCA_DEV_REPO_ROOT") else "orca"
+        )
+        result = subprocess.run(
+            [
+                cli,
+                "orchestration",
+                "worker-list",
+                "--environment",
+                "local",
+                "--json",
+                "--limit",
+                "100",
+                "--full",
+            ],
+            timeout=15,
+            capture_output=True,
+        )
+        response = json.loads(result.stdout)
+        if not response.get("ok"):
+            sys.exit("Orca 查詢失敗，請在本機終端機核對")
+        rows = {w["dispatchId"]: w for w in response["result"]["workers"]}
+        for key in ids:
+            w = rows.get(key)
+            if w:
+                print(
+                    key,
+                    "Orca",
+                    w.get("dispatchStatus"),
+                    w.get("workerState"),
+                    "task",
+                    w.get("taskId"),
+                )
+            else:
+                print(key, "最近 100 筆查無此 ID，尚未核實")
+        return
+    if args.cmd == "show":
+        print(summary(show(path_for(args.id))))
+        return
+    print(summary({"quota": {n: quota(n, time.time()) for n in NAMES}}))
+    rows, at, ids = pool(os.getcwd())
+    print(
+        "Orca",
+        len(ids),
+        "個入口｜公開低風險候選",
+        ",".join(n for n, p in rows.items() if p["state"] == "可候選") or "無",
+        "｜詳見 agent-route pool",
+    )
+    print("最近 8 筆（hook 表示已觸發，manual 表示手動，建議不代表已執行）")
+    for path in sorted(
+        ROOT.glob("????????????.json"), key=lambda p: p.stat().st_mtime, reverse=True
+    )[:8]:
+        try:
+            show(path)
+        except (OSError, ValueError, KeyError):
+            continue
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if ROOT.is_symlink() or ROOT.stat().st_uid != os.getuid():
+            raise ValueError("unsafe audit directory")
+        migrate()
+        main()
+    except Exception:
+        if sys.argv[1:2] == ["hook"]:
+            print("{}")
+        else:
+            raise

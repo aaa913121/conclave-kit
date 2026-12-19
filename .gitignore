@@ -1,0 +1,17 @@
+node_modules/
+.DS_Store
+# written by `herdr-app check` / `herdr-app types` (Herdr's own API typings)
+legacy/herdr-mod/swarm-board/gpui-kit.d.ts
+legacy/herdr-mod/swarm-board/jsconfig.json
+
+# Local agent state and development artifacts
+.freebuff/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.conclave-kit/
+insights-export*.json

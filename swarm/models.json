@@ -1,0 +1,188 @@
+{
+  "source": "swarm/MODELS.md（2026-12-15 讀官方頁面）；職位排序是判斷，不是官方排名。rank：1 首選，2 次選，3 最後才用",
+  "agents": [
+    {
+      "id": "claude",
+      "name": "Claude Code",
+      "models": [
+        {
+          "id": "fable",
+          "name": "Fable 5.2",
+          "price": {
+            "in": "$8",
+            "out": "$40"
+          },
+          "context": "1M",
+          "note": "最高能力；要求高的推理、長時間 agent 工作、多步驟研究。最貴，只給 PM。",
+          "roles": [
+            {
+              "role": "pm",
+              "rank": 1
+            },
+            {
+              "role": "architect",
+              "rank": 3
+            }
+          ]
+        },
+        {
+          "id": "opus",
+          "name": "Opus 5.5",
+          "price": {
+            "in": "$4",
+            "out": "$20"
+          },
+          "context": "1M",
+          "note": "長時間 agentic coding、大型重構、複雜系統。換模型前若用強制 tool_choice 或關閉 thinking，先看 breaking changes。",
+          "roles": [
+            {
+              "role": "architect",
+              "rank": 1
+            },
+            {
+              "role": "pm",
+              "rank": 2
+            },
+            {
+              "role": "implementer",
+              "rank": 3
+            },
+            {
+              "role": "reviewer",
+              "rank": 3,
+              "note": "關鍵模組"
+            }
+          ]
+        },
+        {
+          "id": "sonnet",
+          "name": "Sonnet 5.5",
+          "price": {
+            "in": "$2",
+            "out": "$10"
+          },
+          "context": "1M",
+          "note": "速度和能力兼顧：修 bug、目標明確的程式、資料分析。",
+          "roles": [
+            {
+              "role": "implementer",
+              "rank": 1
+            },
+            {
+              "role": "reviewer",
+              "rank": 1
+            },
+            {
+              "role": "architect",
+              "rank": 2
+            },
+            {
+              "role": "pm",
+              "rank": 3
+            }
+          ]
+        },
+        {
+          "id": "haiku",
+          "name": "Haiku 5.5",
+          "price": {
+            "in": "約 $0.10 起",
+            "out": "約 $0.50 起",
+            "note": "官方頁面沒給單一價格"
+          },
+          "context": "1M",
+          "note": "最快、最便宜；大量低延遲的分類、擷取、路由、subagent 工作。",
+          "roles": [
+            {
+              "role": "composer",
+              "rank": 1,
+              "note": "只負責呼叫 gateway、存檔"
+            },
+            {
+              "role": "implementer",
+              "rank": 2,
+              "note": "單純、量大的部分"
+            }
+          ]
+        }
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "switch": "live"
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "models": [
+        {
+          "id": "default",
+          "name": "GPT-6.1 Sol",
+          "price": {
+            "in": "$2",
+            "out": "$10"
+          },
+          "context": null,
+          "note": "日常專業工作、電腦操作、讀有表格圖表的 PDF；Codex 內建產圖。官方自述事實錯誤率 7.7%。額度緊，不要叫它寫程式。",
+          "roles": [
+            {
+              "role": "artist",
+              "rank": 1,
+              "note": "Codex 內建產圖"
+            },
+            {
+              "role": "reviewer",
+              "rank": 2,
+              "note": "要不同模型的視角時"
+            }
+          ]
+        }
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "switch": "restart"
+    },
+    {
+      "id": "agy",
+      "name": "Antigravity",
+      "models": [
+        {
+          "id": "default",
+          "name": "Gemini 4 Neon",
+          "price": null,
+          "context": "512K",
+          "note": "需要最大推理深度的單一模型工作；agy 唯一有內建瀏覽器。要付費方案（AI Pro／Ultra／Enterprise）。額度緊，只做實機測試。",
+          "roles": [
+            {
+              "role": "tester",
+              "rank": 1,
+              "note": "唯一有內建瀏覽器"
+            },
+            {
+              "role": "artist",
+              "rank": 2,
+              "note": "圖片由另一個模型產，未驗證 agy 成員能否使用"
+            }
+          ]
+        }
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "switch": "restart"
+    }
+  ],
+  "effort_source": "claude --help: --effort low|medium|high|xhigh|max; /model、/effort 是對話中的斜線指令。codex --help: -m、-c model_reasoning_effort=…（可用值依模型而定，這裡只列常用四種）；對話中的 /model 是互動選單，不能腳本化。agy --help: --model、--effort none|low|medium|high|xhigh|max（這裡不列 none）；/model、/effort 是互動選單。"
+}
