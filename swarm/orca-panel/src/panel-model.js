@@ -1,3 +1,7 @@
+import { translator } from './i18n.js'
+
+const zh = translator('zh-TW')
+
 export function computeRemainingPct(usedPct) {
   const n = Number(usedPct)
   if (!Number.isFinite(n)) return 0
@@ -12,49 +16,49 @@ export function levelFromRemaining(leftPct) {
   return 'ok'
 }
 
-export function quotaTierLabel(leftPct) {
+export function quotaTierLabel(leftPct, t = zh) {
   if (leftPct === null || leftPct === undefined || !Number.isFinite(Number(leftPct))) {
-    return '未知'
+    return t('未知')
   }
   const n = Number(leftPct)
-  if (n <= 5) return '停派'
-  if (n < 20) return '僅關鍵'
-  if (n < 40) return '節用'
-  if (n < 70) return '正常'
-  return '充裕'
+  if (n <= 5) return t('停派')
+  if (n < 20) return t('僅關鍵')
+  if (n < 40) return t('節用')
+  if (n < 70) return t('正常')
+  return t('充裕')
 }
 
-export function formatCountdown(resetEpochSec, nowMs = Date.now()) {
+export function formatCountdown(resetEpochSec, nowMs = Date.now(), t = zh) {
   if (resetEpochSec === null || resetEpochSec === undefined || !Number.isFinite(Number(resetEpochSec))) {
-    return '無重置時間'
+    return t('無重置時間')
   }
   const diffSec = Math.floor(Number(resetEpochSec) - nowMs / 1000)
-  if (diffSec <= 60) return '即將重置'
+  if (diffSec <= 60) return t('即將重置')
   const totalMin = Math.floor(diffSec / 60)
   const days = Math.floor(totalMin / 1440)
   const hours = Math.floor((totalMin % 1440) / 60)
   const mins = totalMin % 60
   if (days > 0) {
-    return hours > 0 ? `${days} 天 ${hours} 小時後重置` : `${days} 天後重置`
+    return hours > 0 ? t('{0} 天 {1} 小時後重置', days, hours) : t('{0} 天後重置', days)
   }
   if (hours > 0) {
-    return mins > 0 ? `${hours} 小時 ${mins} 分後重置` : `${hours} 小時後重置`
+    return mins > 0 ? t('{0} 小時 {1} 分後重置', hours, mins) : t('{0} 小時後重置', hours)
   }
-  return `${mins} 分後重置`
+  return t('{0} 分後重置', mins)
 }
 
-export function formatRelativeAgo(epochSec, nowMs = Date.now()) {
+export function formatRelativeAgo(epochSec, nowMs = Date.now(), t = zh) {
   if (epochSec === null || epochSec === undefined || !Number.isFinite(Number(epochSec))) {
-    return '時間未知'
+    return t('時間未知')
   }
   const diffSec = Math.max(0, Math.floor(nowMs / 1000 - Number(epochSec)))
-  if (diffSec < 60) return '剛剛'
+  if (diffSec < 60) return t('剛剛')
   const mins = Math.floor(diffSec / 60)
-  if (mins < 60) return `${mins} 分鐘前`
+  if (mins < 60) return t('{0} 分鐘前', mins)
   const hours = Math.floor(mins / 60)
-  if (hours < 24) return `${hours} 小時前`
+  if (hours < 24) return t('{0} 小時前', hours)
   const days = Math.floor(hours / 24)
-  return `${days} 天前`
+  return t('{0} 天前', days)
 }
 
 export function minLeftOf(entry) {
@@ -106,7 +110,7 @@ export function groupRouteRows(snapshot) {
   return { core, freePool, inactive }
 }
 
-export function diagnoseGap(snapshot) {
+export function diagnoseGap(snapshot, t = zh) {
   if (!snapshot) {
     return {
       summary: [],
@@ -122,18 +126,18 @@ export function diagnoseGap(snapshot) {
 
   const policyExcluded = core.filter((x) => x.entry.reason.includes('政策'))
   if (policyExcluded.length > 0) {
-    summary.push(`${policyExcluded.map((x) => x.name).join('、')} 受 ${policyExcluded[0].entry.reason}`)
+    summary.push(t('{0} 受 {1}', policyExcluded.map((x) => x.name).join(t('、')), t(policyExcluded[0].entry.reason)))
   }
 
   const unknownCore = core.filter((x) => x.entry.reason === '額度未知')
   if (unknownCore.length > 0) {
     hasUnknownCoreQuota = unknownCore.some((x) => x.name !== 'gemini')
-    summary.push(`${unknownCore.map((x) => x.name).join('、')} 目前額度未知（尚未取得最新用量）`)
+    summary.push(t('{0} 目前額度未知（尚未取得最新用量）', unknownCore.map((x) => x.name).join(t('、'))))
   }
 
   const reviewOnly = core.filter((x) => !x.entry.reason && x.entry.lead === false)
   if (reviewOnly.length > 0 && snapshot.missing > 0) {
-    summary.push(`${reviewOnly.map((x) => x.name).join('、')} 在 ${snapshot.role} 職能僅支援複核，不任主責`)
+    summary.push(t('{0} 在 {1} 職能僅支援複核，不任主責', reviewOnly.map((x) => x.name).join(t('、')), snapshot.role))
   }
 
   const otherCoreBlocked = core.filter(
@@ -143,7 +147,7 @@ export function diagnoseGap(snapshot) {
       x.entry.reason !== '額度未知',
   )
   for (const x of otherCoreBlocked) {
-    summary.push(`${x.name}：${x.entry.reason}`)
+    summary.push(t('{0}：{1}', x.name, t(x.entry.reason)))
   }
 
   const unlockable = !snapshot.public
@@ -161,10 +165,10 @@ export function diagnoseGap(snapshot) {
 
   if (canUnlockPublic && snapshot.missing > 0) {
     summary.push(
-      `目前為私有模式，免費池（${unlockableAgents.join('、')}）已上鎖；若此任務確定公開且不含機密，開啟「公開低風險」即可使用。`,
+      t('目前為私有模式，免費池（{0}）已上鎖；若此任務確定公開且不含機密，開啟「公開低風險」即可使用。', unlockableAgents.join(t('、'))),
     )
   } else if (snapshot.missing > 0 && summary.length === 0) {
-    summary.push('目前沒有符合此職能與額度門檻的可用代理，請由 PM 手動指派。')
+    summary.push(t('目前沒有符合此職能與額度門檻的可用代理，請由 PM 手動指派。'))
   }
 
   return {
@@ -175,11 +179,11 @@ export function diagnoseGap(snapshot) {
   }
 }
 
-export function parseSnapshotSafe(raw) {
+export function parseSnapshotSafe(raw, t = zh) {
   try {
     const parsed = JSON.parse(raw)
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      return { ok: false, error: '格式不符：不是有效的 JSON 物件。' }
+      return { ok: false, error: t('格式不符：不是有效的 JSON 物件。') }
     }
     if (
       parsed.schema !== 'conclave.route/1' ||
@@ -196,7 +200,7 @@ export function parseSnapshotSafe(raw) {
       Array.isArray(parsed.rows) ||
       Object.keys(parsed.rows).length > 100
     ) {
-      return { ok: false, error: '格式不符：請貼上完整的調度快照 JSON。' }
+      return { ok: false, error: t('格式不符：請貼上完整的調度快照 JSON。') }
     }
 
     const rowsValid = Object.values(parsed.rows).every((entry) => {
@@ -217,7 +221,7 @@ export function parseSnapshotSafe(raw) {
       )
     })
     if (!rowsValid) {
-      return { ok: false, error: '格式不符：rows 欄位內容無效。' }
+      return { ok: false, error: t('格式不符：rows 欄位內容無效。') }
     }
 
     if (
@@ -227,7 +231,7 @@ export function parseSnapshotSafe(raw) {
         (n) => typeof n === 'string' && Object.prototype.hasOwnProperty.call(parsed.rows, n),
       )
     ) {
-      return { ok: false, error: '格式不符：plan 欄位無效。' }
+      return { ok: false, error: t('格式不符：plan 欄位無效。') }
     }
 
     if (
@@ -242,36 +246,36 @@ export function parseSnapshotSafe(raw) {
           (!a.review || typeof a.review === 'string'),
       )
     ) {
-      return { ok: false, error: '格式不符：attempts 欄位無效。' }
+      return { ok: false, error: t('格式不符：attempts 欄位無效。') }
     }
 
     if (parsed.next != null && typeof parsed.next !== 'string') {
-      return { ok: false, error: '格式不符：next 欄位無效。' }
+      return { ok: false, error: t('格式不符：next 欄位無效。') }
     }
 
     return { ok: true, data: parsed }
   } catch {
-    return { ok: false, error: '格式不符：無法解析 JSON。' }
+    return { ok: false, error: t('格式不符：無法解析 JSON。') }
   }
 }
 
-export function formatElapsed(startedAt, nowMs = Date.now()) {
+export function formatElapsed(startedAt, nowMs = Date.now(), t = zh) {
   const n = Number(startedAt)
   if (startedAt === null || startedAt === undefined || !Number.isFinite(n) || n <= 0) {
     return '—'
   }
   const startMs = n > 1e12 ? n : n * 1000
   const diffSec = Math.max(0, Math.floor((nowMs - startMs) / 1000))
-  if (diffSec < 60) return '剛剛'
+  if (diffSec < 60) return t('剛剛')
   const mins = Math.floor(diffSec / 60)
-  if (mins < 60) return `${mins} 分`
+  if (mins < 60) return t('{0} 分', mins)
   const hours = Math.floor(mins / 60)
   const remMins = mins % 60
   if (hours < 24) {
-    return remMins > 0 ? `${hours} 小時 ${remMins} 分` : `${hours} 小時`
+    return remMins > 0 ? t('{0} 小時 {1} 分', hours, remMins) : t('{0} 小時', hours)
   }
   const days = Math.floor(hours / 24)
-  return `${days} 天`
+  return t('{0} 天', days)
 }
 
 const LIVE_STATE_ORDER = {
@@ -300,7 +304,7 @@ const SHORT_PROVIDER_NAMES = {
   antigravity: 'AGY',
 }
 
-export function summarizeCoreQuotas(usage) {
+export function summarizeCoreQuotas(usage, t = zh) {
   const providers = Array.isArray(usage?.providers) ? usage.providers : []
   return providers.map((p) => {
     const windows = Array.isArray(p?.windows) ? p.windows : []
@@ -310,7 +314,7 @@ export function summarizeCoreQuotas(usage) {
     const level = worstLeft !== null ? levelFromRemaining(worstLeft) : 'unknown'
     const tierLabel = quotaTierLabel(worstLeft)
     const idKey = String(p?.id ?? '').toLowerCase()
-    const shortName = SHORT_PROVIDER_NAMES[idKey] || String(p?.name ?? p?.id ?? '未知')
+    const shortName = SHORT_PROVIDER_NAMES[idKey] || String(p?.name ?? p?.id ?? t('未知'))
     return {
       id: p?.id ?? idKey,
       shortName,
@@ -328,8 +332,8 @@ const MATRIX_ROLE_LABELS = {
   docs: '文件',
 }
 
-export function summarizeMatrixRow(role, snapshot) {
-  const roleLabel = MATRIX_ROLE_LABELS[role] || role
+export function summarizeMatrixRow(role, snapshot, t = zh) {
+  const roleLabel = t(MATRIX_ROLE_LABELS[role]) || role
   if (!snapshot) {
     return {
       role,
@@ -338,8 +342,8 @@ export function summarizeMatrixRow(role, snapshot) {
       primary: null,
       primaryLeft: null,
       primaryModel: null,
-      badgeText: '無法讀取',
-      detailText: '請重新整理',
+      badgeText: t('無法讀取'),
+      detailText: t('請重新整理'),
       publicAgents: [],
       publicScopeLabel: '',
     }
@@ -356,7 +360,7 @@ export function summarizeMatrixRow(role, snapshot) {
     )
     .map((x) => x.name)
     .sort((a, b) => a.localeCompare(b))
-  const publicScopeLabel = role === 'code' ? '公開小改' : '公開可用'
+  const publicScopeLabel = role === 'code' ? t('公開小改') : t('公開可用')
 
   if (Array.isArray(snapshot.plan) && snapshot.plan.length > 0) {
     const primary = snapshot.plan[0]
@@ -371,12 +375,12 @@ export function summarizeMatrixRow(role, snapshot) {
       primary,
       primaryLeft,
       primaryModel,
-      badgeText: primaryLeft !== null ? `剩 ${primaryLeft}%` : '可用',
+      badgeText: primaryLeft !== null ? t('剩 {0}%', primaryLeft) : t('可用'),
       detailText: primaryModel
         ? primaryModel
         : primaryLeft !== null
-          ? `主力訂閱（${quotaTierLabel(primaryLeft)}）`
-          : '主力訂閱已就緒',
+          ? t('主力訂閱（{0}）', quotaTierLabel(primaryLeft, t))
+          : t('主力訂閱已就緒'),
       publicAgents,
       publicScopeLabel,
     }
@@ -394,8 +398,8 @@ export function summarizeMatrixRow(role, snapshot) {
       primary: null,
       primaryLeft: null,
       primaryModel: null,
-      badgeText: '僅關鍵',
-      detailText: `主力保留給關鍵（${conservedText}）`,
+      badgeText: t('僅關鍵'),
+      detailText: t('主力保留給關鍵（{0}）', conservedText),
       publicAgents,
       publicScopeLabel,
     }
@@ -409,8 +413,8 @@ export function summarizeMatrixRow(role, snapshot) {
       primary: null,
       primaryLeft: null,
       primaryModel: null,
-      badgeText: '待偵測',
-      detailText: '尚未取得主力訂閱最新額度',
+      badgeText: t('待偵測'),
+      detailText: t('尚未取得主力訂閱最新額度'),
       publicAgents,
       publicScopeLabel,
     }
@@ -423,8 +427,8 @@ export function summarizeMatrixRow(role, snapshot) {
     primary: null,
     primaryLeft: null,
     primaryModel: null,
-    badgeText: '手動指派',
-    detailText: '目前無符合額度門檻的主力代理',
+    badgeText: t('手動指派'),
+    detailText: t('目前無符合額度門檻的主力代理'),
     publicAgents,
     publicScopeLabel,
   }
@@ -455,20 +459,20 @@ export function sortCrossProjectAgents(agents) {
   })
 }
 
-export function buildActivityFeed(handoffs, checkpoints, recentRoutes) {
+export function buildActivityFeed(handoffs, checkpoints, recentRoutes, t = zh) {
   const timed = []
   if (Array.isArray(handoffs)) {
     for (const h of handoffs) {
       if (!h || typeof h.key !== 'string') continue
       timed.push({
         kind: 'handoff',
-        badge: '交接',
+        badge: t('交接'),
         at: typeof h.at === 'number' ? h.at : 0,
-        title: `交給 ${h.agent || '外部代理'}`,
+        title: t('交給 {0}', h.agent || t('外部代理')),
         detail: h.model || h.key.slice(0, 8),
         status: h.status || null,
         copyCmd: `swarm handoff status ${h.key}`,
-        copyLabel: '複製查詢',
+        copyLabel: t('複製查詢'),
       })
     }
   }
@@ -477,13 +481,13 @@ export function buildActivityFeed(handoffs, checkpoints, recentRoutes) {
       if (!cp || typeof cp.key !== 'string') continue
       timed.push({
         kind: 'checkpoint',
-        badge: '存檔',
+        badge: t('存檔'),
         at: typeof cp.at === 'number' ? cp.at : 0,
         title: `Checkpoint ${cp.key.slice(0, 10)}`,
-        detail: cp.agent || '工作現場快照',
+        detail: cp.agent || t('工作現場快照'),
         status: null,
         copyCmd: `swarm resume ${cp.key} --here`,
-        copyLabel: '複製續作',
+        copyLabel: t('複製續作'),
       })
     }
   }
@@ -494,10 +498,10 @@ export function buildActivityFeed(handoffs, checkpoints, recentRoutes) {
         .filter((r) => r && typeof r.role === 'string')
         .map((r) => ({
           kind: 'route',
-          badge: '調度',
+          badge: t('調度'),
           at: null,
-          title: `${r.role} → ${Array.isArray(r.plan) && r.plan.length ? r.plan.join(' / ') : '無自動人選'}`,
-          detail: `${r.backend} · ${r.result}`,
+          title: `${r.role} → ${Array.isArray(r.plan) && r.plan.length ? r.plan.join(' / ') : t('無自動人選')}`,
+          detail: `${r.backend} · ${t(r.result)}`,
           status: r.result === '尚無回報' ? 'pending' : 'done',
           copyCmd: null,
           copyLabel: null,
@@ -538,7 +542,7 @@ function dispatchState(ids, history) {
  * Who actually did the work, from the global agent-route records.
  * Only closed records (a `done` report) count as work; a suggestion is never treated as execution.
  */
-export function summarizeRouteHistory(history, { days = 7, nowSec = Math.floor(Date.now() / 1000) } = {}) {
+export function summarizeRouteHistory(history, { days = 7, nowSec = Math.floor(Date.now() / 1000) } = {}, t = zh) {
   const empty = {
     days,
     total: 0,
@@ -548,13 +552,13 @@ export function summarizeRouteHistory(history, { days = 7, nowSec = Math.floor(D
     crossReviewed: 0,
     agents: [],
     rows: [],
-    headline: '尚無調度紀錄。',
+    headline: t('尚無調度紀錄。'),
     orcaNote: null,
   }
   if (!history || !Array.isArray(history.records)) return empty
   const cutoff = nowSec - days * 86400
   const records = history.records.filter((r) => r && typeof r.ts === 'number' && r.ts >= cutoff)
-  if (!records.length) return { ...empty, headline: `近 ${days} 天沒有調度紀錄。` }
+  if (!records.length) return { ...empty, headline: t('近 {0} 天沒有調度紀錄。', days) }
 
   const agents = new Map()
   const bump = (name, key) => {
@@ -586,13 +590,13 @@ export function summarizeRouteHistory(history, { days = 7, nowSec = Math.floor(D
     rows.push({
       id: r.id,
       at: done ? done.at : r.ts,
-      project: r.project,
-      scene: `${ROUTE_ROLE_LABELS[r.role] || r.role}・${ROUTE_SIZE_LABELS[r.size] || r.size}`,
+      project: r.project === 'worker.unknownProject' ? t(r.project) : r.project,
+      scene: `${t(ROUTE_ROLE_LABELS[r.role]) || r.role}・${t(ROUTE_SIZE_LABELS[r.size]) || r.size}`,
       receiver: r.host,
       suggested,
       actual: done ? done.actual : null,
-      reviewer: done && done.review !== 'none' ? (done.review === 'self' ? '自驗' : done.review) : null,
-      qa: done ? QA_LABELS[done.qa] || done.qa : null,
+      reviewer: done && done.review !== 'none' ? (done.review === 'self' ? t('自驗') : done.review) : null,
+      qa: done ? t(QA_LABELS[done.qa]) || done.qa : null,
       qaOk: done ? done.qa === 'pass' : null,
       closed: Boolean(done),
       delegated: Boolean(done && done.actual !== r.host),
@@ -609,18 +613,18 @@ export function summarizeRouteHistory(history, { days = 7, nowSec = Math.floor(D
   const executors = agentRows.filter((a) => a.executed > 0)
   let headline
   if (!closed) {
-    headline = `近 ${days} 天 ${records.length} 次請求，沒有結案回報，無法確認誰實際執行。`
+    headline = t('近 {0} 天 {1} 次請求，沒有結案回報，無法確認誰實際執行。', days, records.length)
   } else if (!delegated && executors.length === 1) {
-    headline = `近 ${days} 天結案 ${closed} 次，全部由 ${executors[0].agent} 自己完成，沒有交給其他代理。`
+    headline = t('近 {0} 天結案 {1} 次，全部由 {2} 自己完成，沒有交給其他代理。', days, closed, executors[0].agent)
   } else {
-    const parts = executors.map((a) => `${a.agent} ${a.executed}`).join('、')
-    headline = `近 ${days} 天結案 ${closed} 次：${parts}；其中 ${delegated} 次交給其他代理執行。`
+    const parts = executors.map((a) => `${a.agent} ${a.executed}`).join(t('、'))
+    headline = t('近 {0} 天結案 {1} 次：{2}；其中 {3} 次交給其他代理執行。', days, closed, parts, delegated)
   }
 
   let orcaNote = null
-  if (!history.orcaChecked) orcaNote = '無法連線 Orca，派工未核實。'
+  if (!history.orcaChecked) orcaNote = t('無法連線 Orca，派工未核實。')
   else if (history.unlinkedDispatches > 0)
-    orcaNote = `Orca 最近 100 筆派工中，有 ${history.unlinkedDispatches} 筆不在近 ${history.days} 天的調度紀錄裡（例如手動測試）。`
+    orcaNote = t('Orca 最近 100 筆派工中，有 {0} 筆不在近 {1} 天的調度紀錄裡（例如手動測試）。', history.unlinkedDispatches, history.days)
 
   // Closed records first: they are the ones that say who worked.
   rows.sort((a, b) => Number(b.closed) - Number(a.closed) || b.at - a.at)
@@ -661,7 +665,7 @@ const SOURCE_AGENT = { claude: 'claude', codex: 'codex' }
  * Token use tied to routing, from transcripts on this machine.
  * "主對話" is the assistant the user talked to, per request; "派工" is a worker Orca ran for a closing report.
  */
-export function summarizeRouteTokens(history, { days = 7, nowSec = Math.floor(Date.now() / 1000) } = {}) {
+export function summarizeRouteTokens(history, { days = 7, nowSec = Math.floor(Date.now() / 1000) } = {}, t = zh) {
   const out = {
     days,
     rows: [],
@@ -672,7 +676,7 @@ export function summarizeRouteTokens(history, { days = 7, nowSec = Math.floor(Da
     measured: 0,
     records: 0,
     unmeasuredDispatches: 0,
-    headline: '尚無 token 紀錄。',
+    headline: t('尚無 token 紀錄。'),
   }
   if (!history || !Array.isArray(history.records)) return out
   const cutoff = nowSec - days * 86400
@@ -694,7 +698,7 @@ export function summarizeRouteTokens(history, { days = 7, nowSec = Math.floor(Da
     const tk = r.tokens || { host: null, dispatch: {} }
     if (tk.host) {
       out.measured += 1
-      add(r.host, '主對話', tk.host)
+      add(r.host, t('主對話'), tk.host)
     }
     for (const id of (r.done && r.done.dispatch) || []) {
       const u = tk.dispatch ? tk.dispatch[id] : null
@@ -702,7 +706,7 @@ export function summarizeRouteTokens(history, { days = 7, nowSec = Math.floor(Da
         out.unmeasuredDispatches += 1
         continue
       }
-      add(SOURCE_AGENT[u.source] || u.source, '派工', u)
+      add(SOURCE_AGENT[u.source] || u.source, t('派工'), u)
       out.dispatchTotal += u.total
       out.dispatchCount += 1
     }
@@ -712,16 +716,16 @@ export function summarizeRouteTokens(history, { days = 7, nowSec = Math.floor(Da
   out.fresh = out.rows.reduce((s, g) => s + g.input + g.output, 0)
   if (!out.rows.length) {
     out.headline = out.records
-      ? `近 ${days} 天的 ${out.records} 筆紀錄都沒有 token 資料（只有 2026-12-19 起的新紀錄會記錄）。`
-      : `近 ${days} 天沒有調度紀錄。`
+      ? t('近 {0} 天的 {1} 筆紀錄都沒有 token 資料（只有 2026-12-19 起的新紀錄會記錄）。', days, out.records)
+      : t('近 {0} 天沒有調度紀錄。', days)
     return out
   }
   const share = out.total ? Math.round((out.dispatchTotal / out.total) * 100) : 0
   out.headline =
-    `近 ${days} 天共 ${formatTokens(out.total)} token，扣掉快取讀取後 ${formatTokens(out.fresh)}` +
+    t('近 {0} 天共 {1} token，扣掉快取讀取後 {2}', days, formatTokens(out.total), formatTokens(out.fresh)) +
     (out.dispatchCount
-      ? `，其中派給其他代理 ${out.dispatchCount} 次、${formatTokens(out.dispatchTotal)}（${share}%）。`
-      : '，沒有派給其他代理。')
+      ? t('，其中派給其他代理 {0} 次、{1}（{2}%）。', out.dispatchCount, formatTokens(out.dispatchTotal), share)
+      : t('，沒有派給其他代理。'))
   return out
 }
 

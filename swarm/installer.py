@@ -1,5 +1,6 @@
 """Install this checkout for one user. Keep existing links and unrelated rules."""
 
+from i18n import t
 import argparse
 import contextlib
 import fcntl
@@ -57,9 +58,9 @@ def load_settings(path):
     try:
         doc = json.loads(raw)
     except ValueError:
-        raise ValueError(f"無法解析 {path}，未變更")
+        raise ValueError(t('無法解析 {0}，未變更', path))
     if not isinstance(doc, dict) or not isinstance(doc.get("hooks", {}), dict):
-        raise ValueError(f"{path} 的 hooks 格式不符，未變更")
+        raise ValueError(t('{0} 的 hooks 格式不符，未變更', path))
     return raw, doc
 
 
@@ -98,7 +99,7 @@ def link_state(path, target):
 
 def contents(path):
     if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise ValueError(f"保留非一般檔案 {path}")
+        raise ValueError(t('保留非一般檔案 {0}', path))
     return path.read_bytes() if path.exists() else None
 
 
@@ -106,7 +107,7 @@ def apply(home, a, statefile):
     raw = contents(statefile)
     state = json.loads(raw) if raw is not None else {}
     if state and state.get("root") != str(ROOT):
-        raise ValueError("已由另一份 Conclave 安裝，請從原目錄管理")
+        raise ValueError(t('已由另一份 Conclave 安裝，請從原目錄管理'))
     owned = state.setdefault("links", [])
     rules = state.setdefault("rules", {})
     state["root"] = str(ROOT)
@@ -138,7 +139,7 @@ def apply(home, a, statefile):
             _, doc = load_settings(path)
             print(name, "hook", "enabled" if has_hook(doc, event, host) else "off",
                   "managed" if name in state.get("hooks", {}) else "")
-        print("PATH", shutil.which("swarm") or "未找到 swarm")
+        print("PATH", shutil.which("swarm") or t('未找到 swarm'))
         return
     for name, target in links().items():
         if (not install and (a.advanced or a.hooks or name not in owned)) or (
@@ -148,10 +149,10 @@ def apply(home, a, statefile):
         path = home / name
         status = link_state(path, target)
         if status == "conflict":
-            raise ValueError(f"保留現有項目，未變更 {path}")
+            raise ValueError(t('保留現有項目，未變更 {0}', path))
         if install:
             if not target.exists():
-                raise ValueError(f"找不到 {target}")
+                raise ValueError(t('找不到 {0}', target))
             if status == "missing":
                 changes.append(("link", path, target, None))
                 if name not in owned:
@@ -174,13 +175,13 @@ def apply(home, a, statefile):
                     or BLOCK not in text
                     or name not in rules
                 ):
-                    raise ValueError(f"規則區塊已變動，請先檢查 {path}")
+                    raise ValueError(t('規則區塊已變動，請先檢查 {0}', path))
                 if install:
                     continue
                 entry = rules.pop(name)
                 prefix = entry["prefix"]
                 if prefix not in ("", "\n", "\n\n"):
-                    raise ValueError("無效的安裝紀錄")
+                    raise ValueError(t('無效的安裝紀錄'))
                 segment = prefix + BLOCK if prefix + BLOCK in text else BLOCK
                 updated = text.replace(segment, "", 1).encode()
                 if not updated and entry["created"]:
@@ -227,7 +228,7 @@ def apply(home, a, statefile):
     if raw != new:
         changes.append(("state", statefile, raw, new))
     if not changes:
-        print("無需變更")
+        print(t('無需變更'))
     for kind, path, _, _ in changes:
         print(kind, path)
     if a.dry_run:
@@ -239,7 +240,7 @@ def apply(home, a, statefile):
         backup = Path(tempfile.mkdtemp(prefix="backup-", dir=statefile.parent))
         for fname, _, data in backups:
             atomic(backup / fname, data)
-        print("規則備份", backup)
+        print(t('規則備份'), backup)
     with contextlib.ExitStack() as rollback:
         for kind, path, before, after in changes:
             if kind == "link":
@@ -248,12 +249,12 @@ def apply(home, a, statefile):
                 rollback.callback(path.unlink)
             elif kind == "unlink":
                 if link_state(path, before) != "ok":
-                    raise ValueError(f"連結已變更 {path}")
+                    raise ValueError(t('連結已變更 {0}', path))
                 path.unlink()
                 rollback.callback(path.symlink_to, before)
             else:
                 if contents(path) != before:
-                    raise ValueError(f"檔案已變更 {path}")
+                    raise ValueError(t('檔案已變更 {0}', path))
                 if after is None:
                     path.unlink()
                 else:
@@ -264,9 +265,9 @@ def apply(home, a, statefile):
                     rollback.callback(atomic, path, before)
         rollback.pop_all()
     if install and Path(shutil.which("swarm") or ".").resolve() != ROOT / "swarm/swarm":
-        print('請把以下設定加到 shell 設定檔：export PATH="$HOME/.local/bin:$PATH"')
+        print(t('請把以下設定加到 shell 設定檔：export PATH="$HOME/.local/bin:$PATH"'))
     if changes:
-        print("完成。請在新對話確認技能與規則。")
+        print(t('完成。請在新對話確認技能與規則。'))
 
 
 def main(argv):
@@ -277,19 +278,19 @@ def main(argv):
         "--global",
         dest="advanced",
         action="store_true",
-        help="安裝時加入交接規則；解除時只移除規則",
+        help=t('安裝時加入交接規則；解除時只移除規則'),
     )
     group.add_argument(
         "--hooks",
         action="store_true",
-        help="安裝時另加每輪調度 hook（Claude Code、Codex、Gemini CLI）；解除時只移除 hook",
+        help=t('安裝時另加每輪調度 hook（Claude Code、Codex、Gemini CLI）；解除時只移除 hook'),
     )
     if argv[0] == "install":
-        group.add_argument("--cli-only", action="store_true", help="僅建立 CLI 連結")
+        group.add_argument("--cli-only", action="store_true", help=t('僅建立 CLI 連結'))
         group.add_argument(
-            "--status", action="store_true", help="檢查連結、規則與 PATH"
+            "--status", action="store_true", help=t('檢查連結、規則與 PATH')
         )
-    p.add_argument("--dry-run", action="store_true", help="預覽，不寫入")
+    p.add_argument("--dry-run", action="store_true", help=t('預覽，不寫入'))
     a = p.parse_args(argv[1:])
     home = Path.home()
     state = home / ".config/conclave-kit/installer/state.json"

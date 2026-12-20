@@ -335,10 +335,11 @@ def installed():
 
 def cmd_models(a):
     """What models the boss can use and what each is good for (models.json, from MODELS.md), with which CLIs are installed."""
+    from i18n import t
     try:
         data = json.loads((HERE / "models.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        sys.exit(f"swarm: 讀不到 models.json：{e}")
+        sys.exit(t('swarm: 讀不到 models.json：{0}', e))
     have = installed()
     agents = [{**ag, "installed": ag["id"] in have} for ag in data.get("agents", [])]
     out = {"agents": agents}  # OmniRoute 偵測已移除（封存規劃第一階段），草稿見 legacy/docs/omniroute-draft.md
@@ -346,9 +347,9 @@ def cmd_models(a):
         print(json.dumps(out, ensure_ascii=False))
         return
     for ag in agents:
-        print(f"{ag['name']}{'' if ag['installed'] else '（未安裝）'}")
+        print(f"{ag['name']}{'' if ag['installed'] else t('（未安裝）')}")
         for m in ag["models"]:
-            roles = "、".join(f"{r['role']}={r['rank']}" for r in m.get("roles", []))
+            roles = t('、').join(f"{r['role']}={r['rank']}" for r in m.get("roles", []))
             print(f"  {m['name']:<14} {roles}")
 
 
@@ -1292,31 +1293,32 @@ def cmd_kill(a):
 
 
 def main():
+    from i18n import t
     ap = argparse.ArgumentParser(prog="swarm", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd")
     ap.set_defaults(fn=cmd_start, pm=None, yes=False, no_panel=False, change=False)  # no subcommand: same as `start`
     if sys.argv[1:2] in (["install"], ["uninstall"]):
         from installer import main as install_main
         return install_main(sys.argv[1:])
-    sub.add_parser("install", help="連結 CLI 與技能，選配全域交接規則")
-    sub.add_parser("uninstall", help="移除本安裝器管理的項目")
+    sub.add_parser("install", help=t('連結 CLI 與技能，選配全域交接規則'))
+    sub.add_parser("uninstall", help=t('移除本安裝器管理的項目'))
     if sys.argv[1:2] == ["handoff"]:
         from handoff import main as handoff_main
         return handoff_main(sys.argv[2:], CONFIG, project_root(os.getcwd()).resolve())
-    sub.add_parser("handoff", help="在 Terminal、tmux、Herdr 或 Orca 交接給指定代理")
+    sub.add_parser("handoff", help=t('在 Terminal、tmux、Herdr 或 Orca 交接給指定代理'))
     if sys.argv[1:2] == ["insights"]:
         from insights import main as insights_main
         return insights_main(sys.argv[2:], CONFIG)
-    sub.add_parser("insights", help="本機調度成效及驗收報告")
+    sub.add_parser("insights", help=t('本機調度成效及驗收報告'))
     if sys.argv[1:2] in (["resume"], ["checkpoint"]):
         from continuation import main as continue_main
         return continue_main(sys.argv[1:], CONFIG, project_root(os.getcwd()).resolve())
-    sub.add_parser("resume", help="用 ID 回到原代理對話或讀取交接")
-    sub.add_parser("checkpoint", help="保存本機交接摘要")
+    sub.add_parser("resume", help=t('用 ID 回到原代理對話或讀取交接'))
+    sub.add_parser("checkpoint", help=t('保存本機交接摘要'))
     if sys.argv[1:2] == ["route"]:
         from agent_route import main as route_main
         return route_main(sys.argv[2:], CONFIG)
-    sub.add_parser("route", help="本機調度建議、額度與驗收紀錄（不派工）")
+    sub.add_parser("route", help=t('本機調度建議、額度與驗收紀錄（不派工）'))
     s = sub.add_parser("init")
     s.add_argument("--title", required=True)
     s.add_argument("--agent", help="the PM's agent (default: what `swarm` registered, else claude)")

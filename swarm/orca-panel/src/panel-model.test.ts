@@ -1,3 +1,4 @@
+import { dictionaries, selectLocale, translator, usageText } from './i18n.js'
 import { assert, test } from 'orca/testing'
 import {
   buildActivityFeed,
@@ -501,4 +502,38 @@ test('summarizeRouteTokens splits the main conversation from dispatched workers'
   assert.deepEqual([formatTokens(0), formatTokens(950), formatTokens(1234), formatTokens(198778), formatTokens(6979605)], ['0', '950', '1.2k', '199k', '7.0M'])
   // Unit boundaries: round first, then pick the unit.
   assert.deepEqual([999.6, 9960, 999_999, 9_960_000, 12_400_000].map(formatTokens), ['1.0k', '10k', '1.0M', '10M', '12M'])
+})
+
+test('saved language overrides the browser and dictionaries cover both locales', () => {
+  assert.equal(selectLocale('en', 'zh-TW'), 'en')
+  assert.equal(selectLocale('zh-TW', 'en'), 'zh-TW')
+  assert.equal(selectLocale(null, 'zh-CN'), 'zh-TW')
+  assert.equal(selectLocale('invalid', 'de'), 'en')
+  const zh = dictionaries['zh-TW']
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(dictionaries.en).sort())
+  for (const dict of Object.values(dictionaries)) {
+    for (const value of Object.values(dict)) assert.ok(value.trim())
+  }
+})
+
+test('the same dashboard data renders in either language', () => {
+  const zh = translator('zh-TW')
+  const en = translator('en')
+  const usage = { input: 5, cached: 0, output: 2, total: 7, source: 'claude' }
+  const history = { records: [{
+    host: 'codex', ts: 100, role: 'code', size: 'normal', plan: ['claude'],
+    done: { actual: 'claude', qa: 'pass', review: 'self', dispatch: ['worker'] },
+    tokens: { host: usage, dispatch: { worker: usage } },
+  }] }
+  const options = { nowSec: 101, days: 7 }
+  assert.match(summarizeRouteHistory(history, options, zh).headline, /近 7 天結案/)
+  const summary = summarizeRouteHistory(history, options, en)
+  assert.match(summary.headline, /Last 7 days/)
+  assert.equal(summary.rows[0].qa, 'Passed')
+  assert.match(summary.orcaNote, /unverified/)
+  const labels = (t: typeof en) => summarizeRouteTokens(history, options, t).rows.map((r) => r.kind)
+  assert.deepEqual(labels(zh), ['主對話', '派工'])
+  assert.deepEqual(labels(en), ['Main chat', 'Dispatch'])
+  assert.equal(usageText('Claude Code 共用狀態列（剛剛）', en), 'Shared Claude Code status line (just now)')
+  assert.equal(en('worker.missingDir:/a:b'), 'Workspace directory not found locally: /a:b')
 })

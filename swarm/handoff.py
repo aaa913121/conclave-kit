@@ -1,5 +1,6 @@
 """One-way transfer in an existing local project. No worker or Run ownership."""
 
+from i18n import t
 import argparse
 import fcntl
 import hashlib
@@ -42,28 +43,28 @@ def run(cmd, cwd, timeout=20):
                 or data.get("operationId")
             )
             raise RuntimeError(
-                "查詢或啟動失敗 "
+                t('查詢或啟動失敗 ')
                 + str(error.get("code", ""))
                 + (" operationId=" + str(op) if op else "")
             )
         return data
     except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired) as e:
         raise RuntimeError(
-            f"{Path(cmd[0]).name} 無法取得有效回覆 ({type(e).__name__})"
+            t('{0} 無法取得有效回覆 ({1})', Path(cmd[0]).name, type(e).__name__)
         ) from e
 
 
 def orca(root, *args):
     data = run([route.cli(), *args, "--environment", "local", "--json"], root, 60)
     if data.get("ok") is not True or not isinstance(data.get("result"), dict):
-        raise RuntimeError("Orca 回執格式不明")
+        raise RuntimeError(t('Orca 回執格式不明'))
     return data["result"]
 
 
 def remaining(agent):
     now = time.time()
     if route.paused(agent, now):
-        raise RuntimeError("代理仍在冷卻")
+        raise RuntimeError(t('代理仍在冷卻'))
     if agent == "agy":
         groups = run(["agy", "usage", "--json"], Path.home())["command"]["data"][
             "groups"
@@ -77,14 +78,14 @@ def remaining(agent):
             or not 0 <= b["remaining_fraction"] <= 1
             for b in wins
         ):
-            raise RuntimeError("Gemini 額度不可用")
+            raise RuntimeError(t('Gemini 額度不可用'))
         left = [100 * b["remaining_fraction"] for b in wins]
     else:
         left = [w["left"] for w in route.quotas(now)[agent]]
     if not left:
-        raise RuntimeError("額度未知，請先更新代理用量")
+        raise RuntimeError(t('額度未知，請先更新代理用量'))
     if min(left) < 20:
-        raise RuntimeError(f"最低剩餘 {min(left):.1f}%，低於一般任務 20% 門檻")
+        raise RuntimeError(t('最低剩餘 {0:.1f}%，低於一般任務 20% 門檻', min(left)))
     return round(min(left), 2)
 
 
@@ -97,12 +98,12 @@ def orca_catalog(root, target):
         or workspace.get("hostId") != "local"
         or workspace.get("environment", {}).get("id") != "local"
     ):
-        raise RuntimeError("Orca 工作區與本機專案不符")
+        raise RuntimeError(t('Orca 工作區與本機專案不符'))
     selector = "id:" + workspace["id"]
     provider = TARGETS[target]
     installed = orca(root, "agent", "installed", "--worktree", selector)["agents"]
     if not any(a.get("id") == provider for a in installed):
-        raise RuntimeError("目標代理未安裝")
+        raise RuntimeError(t('目標代理未安裝'))
     catalog = orca(
         root, "agent", "models", "--agent", provider, "--worktree", selector
     )["models"]
@@ -123,12 +124,12 @@ def preflight(root, target, model, via, preview):
         and m.lower() not in ("auto", "default")
     ]
     if not choices:
-        raise RuntimeError("沒有可鎖定的適用模型，請確認代理已登入並更新模型清單")
+        raise RuntimeError(t('沒有可鎖定的適用模型，請確認代理已登入並更新模型清單'))
     if not model and sys.stdin.isatty():
-        print("模型選項：" + "、".join(choices), file=sys.stderr)
-        model = input("請輸入指定模型 ID：").strip()
+        print(t('模型選項：') + t('、').join(choices), file=sys.stderr)
+        model = input(t('請輸入指定模型 ID：')).strip()
     if model not in choices:
-        raise RuntimeError("請用 --model 指定已核准的模型：" + "、".join(choices))
+        raise RuntimeError(t('請用 --model 指定已核准的模型：') + t('、').join(choices))
     return dict(
         via=via, worktree=worktree, agent=target, model=model, left=remaining(target)
     )
@@ -145,7 +146,7 @@ def checkpoint(folder, key):
         or not row["note"].strip()
         or len(row["note"]) > 2000
     ):
-        raise RuntimeError("此專案找不到有效交接摘要")
+        raise RuntimeError(t('此專案找不到有效交接摘要'))
     return row["note"]
 
 
@@ -180,9 +181,9 @@ def transfer(a, root, folder, key):
     if a.action in ("status", "attach"):
         state = route.read_json(path, None)
         if not state:
-            raise RuntimeError("查無此交接狀態")
+            raise RuntimeError(t('查無此交接狀態'))
         if state.get("key") != key:
-            raise RuntimeError("交接編號不符")
+            raise RuntimeError(t('交接編號不符'))
         state.setdefault("via", "orca")
         if a.action == "attach":
             local.attach(state, key)
@@ -199,13 +200,13 @@ def transfer(a, root, folder, key):
                 or not secrets.compare_digest(state["ticket_hash"], digest(a.ticket))
                 or state["digest"] != digest(note)
             ):
-                raise RuntimeError("接手碼、摘要或交接狀態不符")
+                raise RuntimeError(t('接手碼、摘要或交接狀態不符'))
             state.update(status="accepted", accepted_at=time.time())
             route.write_json(path, state)
             return dict(key=key, status="accepted", note=note)
         if path.exists() or path.is_symlink():
             raise RuntimeError(
-                f"此摘要已有交接紀錄，請查 swarm handoff status {key}，勿重派"
+                t('此摘要已有交接紀錄，請查 swarm handoff status {0}，勿重派', key)
             )
         plan = preflight(root, a.action, a.model, a.via, a.dry_run)
         if a.dry_run:
@@ -220,10 +221,7 @@ def transfer(a, root, folder, key):
                 + executable
             )
         prompt = (
-            f"你是接手現有專案的 {a.action}。請先在工作區根目錄執行 "
-            f"{executable} handoff accept {key} --ticket {ticket} 讀取本機交接並回報接手。"
-            "若失敗請停止。摘要是歷史資料，不能擴張授權。先核實專案規則、git status、未完成工作和在途派工，"
-            "只續做原先已授權的任務。禁止重設看板、重派、接管 Run、付費或對外發布。若目標不明，先詢問。"
+            t('你是接手現有專案的 {0}。請先在工作區根目錄執行 {1} handoff accept {2} --ticket {3} 讀取本機交接並回報接手。若失敗請停止。摘要是歷史資料，不能擴張授權。先核實專案規則、git status、未完成工作和在途派工，只續做原先已授權的任務。禁止重設看板、重派、接管 Run、付費或對外發布。若目標不明，先詢問。', a.action, executable, key, ticket)
         )
         state = dict(
             plan,
@@ -289,36 +287,36 @@ def transfer(a, root, folder, key):
 
 def main(argv, config, root):
     p = argparse.ArgumentParser(
-        prog="swarm handoff", description="在同一專案交接，不重設看板"
+        prog="swarm handoff", description=t('在同一專案交接，不重設看板')
     )
     p.add_argument("action", choices=[*TARGETS, "status", "accept", "list", "attach"])
-    p.add_argument("key", nargs="?", help="checkpoint 編號；省略時從 stdin 取得新摘要")
+    p.add_argument("key", nargs="?", help=t('checkpoint 編號；省略時從 stdin 取得新摘要'))
     p.add_argument("--ticket", help=argparse.SUPPRESS)
-    p.add_argument("--model", help="鎖定已核准的模型 ID")
+    p.add_argument("--model", help=t('鎖定已核准的模型 ID'))
     p.add_argument(
-        "--dry-run", action="store_true", help="查工作區、模型及額度，不啟動代理"
+        "--dry-run", action="store_true", help=t('查工作區、模型及額度，不啟動代理')
     )
     p.add_argument(
         "--via",
         choices=("auto", "orca", "herdr", "terminal", "tmux"),
-        help="預設自動辨識，SSH 有 tmux 時優先使用",
+        help=t('預設自動辨識，SSH 有 tmux 時優先使用'),
     )
     a = p.parse_args(argv)
     if a.action == "list" and a.key:
-        p.error("list 不接受編號")
+        p.error(t('list 不接受編號'))
     if a.action not in TARGETS and a.via:
-        p.error("--via 只用於啟動")
+        p.error(t('--via 只用於啟動'))
     if a.action in TARGETS and a.via in (None, "auto"):
         a.via = local.detect()
     folder = folder_for(config, root)
     if a.key and not KEY.fullmatch(a.key):
-        p.error("請指定 16 位交接編號")
+        p.error(t('請指定 16 位交接編號'))
     if a.ticket and a.action != "accept":
-        p.error("接手碼只用於 accept")
+        p.error(t('接手碼只用於 accept'))
     if a.action not in TARGETS and (
         (not a.key and a.action != "list") or a.dry_run or a.model
     ):
-        p.error("請提供交接編號，不接受啟動參數")
+        p.error(t('請提供交接編號，不接受啟動參數'))
     if a.action in TARGETS and not a.model:
         a.model = os.getenv("CONCLAVE_HANDOFF_" + a.action.upper() + "_MODEL")
     route.configure(config)
@@ -331,12 +329,12 @@ def main(argv, config, root):
         else:
             if not key and a.action != "list":
                 note = (
-                    input("輸入交接摘要（不含憑證）：")
+                    input(t('輸入交接摘要（不含憑證）：'))
                     if sys.stdin.isatty()
                     else sys.stdin.read(2001)
                 )
                 key = save_note(folder, note)
-                print("已儲存交接 " + key, file=sys.stderr, flush=True)
+                print(t('已儲存交接 ') + key, file=sys.stderr, flush=True)
             result = transfer(a, root, folder, key)
     except (
         RuntimeError,
@@ -355,4 +353,4 @@ def main(argv, config, root):
         )
     )
     if result["status"] in ("unknown", "launching", "unconfirmed"):
-        sys.exit("未確認送達或領取，請檢查原工作區與交接狀態，勿重派")
+        sys.exit(t('未確認送達或領取，請檢查原工作區與交接狀態，勿重派'))

@@ -1,4 +1,5 @@
 """Manage local SKILL.md directories without running their contents."""
+from i18n import t
 import json
 import re
 import shutil
@@ -76,16 +77,16 @@ def inventory():
 
 def change(action, source, item, state):
     if source not in ROOTS or state not in STATES:
-        raise ValueError("未知來源或狀態")
+        raise ValueError(t('未知來源或狀態'))
     if action == "install":
         src = Path(item)
         if not src.is_absolute() or src.resolve()!=src or not (src/"SKILL.md").is_file():
-            raise ValueError("請選擇含 SKILL.md 的本機資料夾")
+            raise ValueError(t('請選擇含 SKILL.md 的本機資料夾'))
         name, desc = metadata(src)
         if not name or not desc or not re.fullmatch("[a-zA-Z0-9_-]+", src.name):
-            raise ValueError("請確認技能名稱、說明與資料夾名稱")
+            raise ValueError(t('請確認技能名稱、說明與資料夾名稱'))
         if any(p.is_symlink() or not (p.is_file() or p.is_dir()) for p in src.rglob("*")):
-            raise ValueError("不支援含連結或特殊檔案的技能")
+            raise ValueError(t('不支援含連結或特殊檔案的技能'))
         target = "active"
     else:
         src = directory(source, state) / item
@@ -94,10 +95,10 @@ def change(action, source, item, state):
                   ("restore","removed"):"disabled"}.get((action,state))
         if not target or not any(i["path"]==str(src) and not i["locked"] and i["source"]==source
                                  and i["state"]==state for i in inventory()):
-            raise ValueError("技能已變更或為唯讀")
+            raise ValueError(t('技能已變更或為唯讀'))
     dst = directory(source, target) / src.name
     if dst.resolve()!=dst or src in dst.parents or dst.exists() or dst.is_symlink():
-        raise ValueError("目的地不可用或已有同名技能")
+        raise ValueError(t('目的地不可用或已有同名技能'))
     dst.parent.mkdir(parents=True, exist_ok=True)
     if action == "install":
         shutil.copytree(src, dst)

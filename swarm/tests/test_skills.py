@@ -1,11 +1,14 @@
 import os
 import runpy
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-store = runpy.run_path(str(Path(__file__).resolve().parents[1] / "skill_store.py"))
+HERE = Path(__file__).resolve().parents[1]
+with patch.object(sys, "path", [str(HERE), *sys.path]):
+    store = runpy.run_path(str(HERE / "skill_store.py"))
 
 
 class SkillTest(unittest.TestCase):

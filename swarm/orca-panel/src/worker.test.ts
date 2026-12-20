@@ -1,3 +1,4 @@
+import { translator } from './i18n.js'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as worker from './worker'
 import {
@@ -7,6 +8,8 @@ import {
   setSwarmRunnerForTest,
   setUsageRunnerForTest,
 } from './worker.ts'
+
+const zh = translator('zh-TW')
 
 // Never reach the real agent-route (it would ask the live Orca) unless a test stubs it.
 const ROUTE_NOT_STUBBED = async (): Promise<string> => {
@@ -212,7 +215,7 @@ test('rejects remote and missing workspaces without invoking swarm runner', asyn
       isPublic: false,
     })
     assert.equal(rRemote.snapshot, null)
-    assert.match(rRemote.error ?? '', /遠端主機/)
+    assert.match(zh(rRemote.error ?? ''), /遠端主機/)
     await wRemote.deactivate()
 
     const noFocusHost = mockHost({
@@ -228,7 +231,7 @@ test('rejects remote and missing workspaces without invoking swarm runner', asyn
       isPublic: false,
     })
     assert.equal(rNone.snapshot, null)
-    assert.match(rNone.error ?? '', /沒有聚焦/)
+    assert.match(zh(rNone.error ?? ''), /沒有聚焦/)
     await wNone.deactivate()
 
     assert.equal(called, 0)
@@ -255,7 +258,7 @@ test('rejects invalid role or size without invoking swarm runner', async () => {
       isPublic: false,
     })
     assert.equal(res.snapshot, null)
-    assert.match(res.error ?? '', /無效/)
+    assert.match(zh(res.error ?? ''), /無效/)
     assert.equal(called, 0)
     await w.deactivate()
   } finally {
@@ -443,7 +446,7 @@ test('dashboard.load degrades gracefully on partial failures and returns usage a
     const rAllFail = await wAllFail.request('dashboard.load', {})
     assert.deepEqual(JSON.parse(JSON.stringify(rAllFail)), rAllFail)
     assert.equal(rAllFail.snapshot, null)
-    assert.match(rAllFail.snapshotError ?? '', /all routes failed/)
+    assert.match(zh(rAllFail.snapshotError ?? ''), /all routes failed/)
     await wAllFail.deactivate()
 
     const noFocusHost = mockHost({
@@ -468,7 +471,7 @@ test('dashboard.load degrades gracefully on partial failures and returns usage a
     assert.deepEqual(JSON.parse(JSON.stringify(rNoFocus)), rNoFocus)
     assert.equal(rNoFocus.snapshot, null)
     assert.deepEqual(rNoFocus.matrix, [])
-    assert.match(rNoFocus.snapshotError ?? '', /沒有聚焦/)
+    assert.match(zh(rNoFocus.snapshotError ?? ''), /沒有聚焦/)
     assert.equal(rNoFocus.usage?.providers.length, 2)
     assert.equal(rNoFocus.liveAgents.length, 1)
     assert.equal(rNoFocus.liveAgents[0].state, 'waiting')

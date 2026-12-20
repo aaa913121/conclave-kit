@@ -1,3 +1,4 @@
+import { selectLocale, translator, usageText } from './i18n.js'
 import {
   buildActivityFeed,
   cleanSnippet,
@@ -63,6 +64,8 @@ function savePrefs(prefs) {
 }
 
 const initialPrefs = loadPrefs()
+let locale = selectLocale(initialPrefs.locale, navigator.language)
+let msg = translator(locale)
 const state = {
   tab: VALID_TABS.includes(initialPrefs.tab) ? initialPrefs.tab : 'overview',
   loading: false,
@@ -92,6 +95,7 @@ let debounceTimer = null
 
 function persistPrefs() {
   savePrefs({
+    locale,
     tab: state.tab,
     simRole: state.simRole,
     simSize: state.simSize,
@@ -170,23 +174,23 @@ function updateHeader() {
 
   if (state.loading && !dash) {
     dot.className = 'status-dot is-loading'
-    sub.textContent = '正在同步動態與調度…'
+    sub.textContent = msg('正在同步動態與調度…')
   } else if (state.manualSnapshot) {
     dot.className = 'status-dot is-warn'
-    sub.textContent = `手動快照 · ${formatRelativeAgo(state.manualSnapshot.ts)}`
+    sub.textContent = msg('手動快照 · {0}', formatRelativeAgo(state.manualSnapshot.ts, Date.now(), msg))
   } else if (state.requestError || (dash?.snapshotError && !hasMatrixSnapshot && state.liveAgents.length === 0)) {
     dot.className = 'status-dot is-warn'
-    sub.textContent = state.requestError || dash?.snapshotError || '無法取得工作區狀態'
+    sub.textContent = msg(state.requestError || dash?.snapshotError) || msg('無法取得工作區狀態')
   } else if (dash) {
-    let activity = '待命中'
+    let activity = msg('待命中')
     if (workingCount > 0 && waitingCount > 0) {
-      activity = `${workingCount} 運作中 · ${waitingCount} 待回覆`
+      activity = msg('{0} 運作中 · {1} 待回覆', workingCount, waitingCount)
     } else if (workingCount > 0) {
-      activity = `${workingCount} 運作中`
+      activity = msg('{0} 運作中', workingCount)
     } else if (waitingCount > 0) {
-      activity = `${waitingCount} 待你回覆`
+      activity = msg('{0} 待你回覆', waitingCount)
     } else if (state.liveAgents.length > 0) {
-      activity = `${state.liveAgents.length} 已完成`
+      activity = msg('{0} 已完成', state.liveAgents.length)
     }
 
     if (state.loading) {
@@ -199,16 +203,16 @@ function updateHeader() {
 
     let suffix = ''
     if (otherWorking > 0) {
-      suffix = `其他專案 ${otherWorking} 運作中`
+      suffix = msg('其他專案 {0} 運作中', otherWorking)
     } else if (otherWaiting > 0) {
-      suffix = `其他專案 ${otherWaiting} 待回覆`
+      suffix = msg('其他專案 {0} 待回覆', otherWaiting)
     } else if (dash.fetchedAt) {
-      suffix = `更新於 ${formatRelativeAgo(dash.fetchedAt)}`
+      suffix = msg('更新於 {0}', formatRelativeAgo(dash.fetchedAt, Date.now(), msg))
     }
     sub.textContent = suffix ? `${activity} · ${suffix}` : activity
   } else {
     dot.className = 'status-dot'
-    sub.textContent = '等待載入工作區資訊'
+    sub.textContent = msg('等待載入工作區資訊')
   }
 
   refreshBtn.disabled = state.loading
@@ -217,12 +221,12 @@ function updateHeader() {
 
 function updateQuotaTabIndicator() {
   const tabBtn = document.querySelector('.tab-btn[data-tab="quota"]')
-  const items = summarizeCoreQuotas(state.dashboard?.usage)
+  const items = summarizeCoreQuotas(state.dashboard?.usage, msg)
 
   if (tabBtn instanceof HTMLElement) {
     if (items.length > 0) {
       tabBtn.title = items
-        .map((x) => `${x.shortName} ${x.worstLeft !== null ? `${x.worstLeft}%` : '未知'}`)
+        .map((x) => `${x.shortName} ${x.worstLeft !== null ? `${x.worstLeft}%` : msg('未知')}`)
         .join(' · ')
     } else {
       tabBtn.removeAttribute('title')
@@ -232,12 +236,12 @@ function updateQuotaTabIndicator() {
 
 function liveStateMeta(agentState) {
   if (agentState === 'working') {
-    return { dotCls: 'is-loading', chipCls: 'is-info', label: '運作中' }
+    return { dotCls: 'is-loading', chipCls: 'is-info', label: msg('運作中') }
   }
   if (agentState === 'blocked' || agentState === 'waiting') {
-    return { dotCls: 'is-warn', chipCls: 'is-warn', label: '等你回覆' }
+    return { dotCls: 'is-warn', chipCls: 'is-warn', label: msg('等你回覆') }
   }
-  return { dotCls: 'is-ready', chipCls: 'is-ok', label: '已完成' }
+  return { dotCls: 'is-ready', chipCls: 'is-ok', label: msg('已完成') }
 }
 
 function renderLiveAgentsSection() {
@@ -245,13 +249,13 @@ function renderLiveAgentsSection() {
   const workingCount = sorted.filter((a) => a.state === 'working').length
   const waitingCount = sorted.filter((a) => a.state === 'waiting' || a.state === 'blocked').length
 
-  let headBadge = '<span class="chip">待命</span>'
+  let headBadge = `<span class="chip">${msg('待命')}</span>`
   if (workingCount > 0) {
-    headBadge = `<span class="chip is-info num">${workingCount} 運作中</span>`
+    headBadge = `<span class="chip is-info num">${msg('{0} 運作中', workingCount)}</span>`
   } else if (waitingCount > 0) {
-    headBadge = `<span class="chip is-warn num">${waitingCount} 等你回覆</span>`
+    headBadge = `<span class="chip is-warn num">${msg('{0} 等你回覆', waitingCount)}</span>`
   } else if (sorted.length > 0) {
-    headBadge = '<span class="chip is-ok">全部完成</span>'
+    headBadge = `<span class="chip is-ok">${msg('全部完成')}</span>`
   }
 
   const nowMs = Date.now()
@@ -260,10 +264,10 @@ function renderLiveAgentsSection() {
         ${sorted
           .map((a) => {
             const meta = liveStateMeta(a.state)
-            const kindLabel = a.kind === 'chat' ? '聊天' : '終端'
-            const name = a.agent || a.title || (a.kind === 'chat' ? '未命名聊天' : '未命名終端')
+            const kindLabel = a.kind === 'chat' ? msg('聊天') : msg('終端')
+            const name = a.agent || a.title || (a.kind === 'chat' ? msg('未命名聊天') : msg('未命名終端'))
             const rawDesc = a.taskTitle || (a.title && a.title !== a.agent ? a.title : '')
-            const desc = rawDesc || (a.kind === 'chat' ? '聊天分頁' : '終端機')
+            const desc = rawDesc || (a.kind === 'chat' ? msg('聊天分頁') : msg('終端機'))
             const snippet = cleanSnippet(a.lastMessage)
             return `
               <div class="live-row">
@@ -277,7 +281,7 @@ function renderLiveAgentsSection() {
                 </div>
                 <div class="live-row-sub">
                   <span class="live-task" title="${esc(desc)}">${esc(desc)}</span>
-                  <span class="num" data-started-at="${esc(a.stateStartedAt)}">${esc(formatElapsed(a.stateStartedAt, nowMs))}</span>
+                  <span class="num" data-started-at="${esc(a.stateStartedAt)}">${esc(formatElapsed(a.stateStartedAt, nowMs, msg))}</span>
                 </div>
                 ${snippet ? `<div class="live-snippet">${esc(snippet)}</div>` : ''}
               </div>
@@ -285,12 +289,12 @@ function renderLiveAgentsSection() {
           })
           .join('')}
       </div>`
-    : `<div class="empty-box">目前此工作區沒有運作中的代理。開啟任意代理分頁後會自動顯示在這裡。</div>`
+    : `<div class="empty-box">${msg('目前此工作區沒有運作中的代理。開啟任意代理分頁後會自動顯示在這裡。')}</div>`
 
   return `
     <div id="live-agents-slot" class="section-block">
       <div class="section-head">
-        <h2 class="section-title">本專案動態</h2>
+        <h2 class="section-title">${msg('本專案動態')}</h2>
         ${headBadge}
       </div>
       ${bodyHtml}
@@ -300,20 +304,21 @@ function renderLiveAgentsSection() {
 
 function renderCrossProjectRow(item, nowMs) {
   const meta = liveStateMeta(item.state)
-  const kindLabel = item.kind === 'chat' ? '聊天' : '終端'
+  const repo = item.repo === 'worker.unnamedProject' ? msg(item.repo) : item.repo
+  const kindLabel = item.kind === 'chat' ? msg('聊天') : msg('終端')
   const rawTitle =
     (item.title && item.title.trim()) ||
-    (item.workspace && item.workspace.trim() ? `${item.workspace} 工作區` : '') ||
-    (item.kind === 'chat' ? '聊天分頁' : '終端機')
+    (item.workspace && item.workspace.trim() ? msg('{0} 工作區', item.workspace) : '') ||
+    (item.kind === 'chat' ? msg('聊天分頁') : msg('終端機'))
   const updatedSec = toEpochSec(item.updatedAt)
-  const whenText = updatedSec !== null ? formatRelativeAgo(updatedSec, nowMs) : '—'
+  const whenText = updatedSec !== null ? formatRelativeAgo(updatedSec, nowMs, msg) : '—'
   const snippet = cleanSnippet(item.lastMessage)
   return `
     <div class="live-row">
       <div class="live-row-top">
         <div class="agent-name-group">
           <span class="status-dot ${meta.dotCls}" aria-hidden="true"></span>
-          <span class="repo-tag" title="${esc(item.repo)}">${esc(item.repo)}</span>
+          <span class="repo-tag" title="${esc(repo)}">${esc(repo)}</span>
           ${item.agent ? `<span class="agent-muted">${esc(item.agent)}</span>` : ''}
           <span class="kind-tag">${esc(kindLabel)}</span>
         </div>
@@ -336,10 +341,10 @@ function renderCrossProjectSection() {
     return `
       <div class="section-block">
         <div class="section-head">
-          <h2 class="section-title">其他專案動態</h2>
-          <span class="chip">0 個專案</span>
+          <h2 class="section-title">${msg('其他專案動態')}</h2>
+          <span class="chip">${msg('0 個專案')}</span>
         </div>
-        <div class="empty-box">目前沒有其他專案的代理動態。</div>
+        <div class="empty-box">${msg('目前沒有其他專案的代理動態。')}</div>
       </div>
     `
   }
@@ -349,11 +354,11 @@ function renderCrossProjectSection() {
   const activeCount = workingCount + waitingCount
   const repoCount = new Set(sorted.map((a) => a.repo)).size
 
-  let headBadge = `<span class="chip num">${repoCount} 個專案</span>`
+  let headBadge = `<span class="chip num">${msg('{0} 個專案', repoCount)}</span>`
   if (workingCount > 0) {
-    headBadge = `<span class="chip is-info num">${workingCount} 運作中</span>`
+    headBadge = `<span class="chip is-info num">${msg('{0} 運作中', workingCount)}</span>`
   } else if (waitingCount > 0) {
-    headBadge = `<span class="chip is-warn num">${waitingCount} 等你回覆</span>`
+    headBadge = `<span class="chip is-warn num">${msg('{0} 等你回覆', waitingCount)}</span>`
   }
 
   const visibleLimit = Math.max(4, activeCount)
@@ -364,8 +369,8 @@ function renderCrossProjectSection() {
   const extraFold = extraItems.length
     ? `<details class="fold">
         <summary class="fold-summary">
-          <span>展開其餘 ${extraItems.length} 筆動態</span>
-          <span class="num">${extraItems.length} 項</span>
+          <span>${msg('展開其餘 {0} 筆動態', extraItems.length)}</span>
+          <span class="num">${msg('{0} 項', extraItems.length)}</span>
         </summary>
         <div class="agent-list">
           ${extraItems.map((item) => renderCrossProjectRow(item, nowMs)).join('')}
@@ -376,7 +381,7 @@ function renderCrossProjectSection() {
   return `
     <div class="section-block">
       <div class="section-head">
-        <h2 class="section-title">其他專案動態</h2>
+        <h2 class="section-title">${msg('其他專案動態')}</h2>
         ${headBadge}
       </div>
       <div class="agent-list">
@@ -389,21 +394,21 @@ function renderCrossProjectSection() {
 
 function renderActivityFeedSection() {
   const dash = state.dashboard
-  const items = buildActivityFeed(dash?.handoffs, dash?.checkpoints, dash?.recentRoutes)
+  const items = buildActivityFeed(dash?.handoffs, dash?.checkpoints, dash?.recentRoutes, msg)
   const nowMs = Date.now()
 
   const bodyHtml = items.length
     ? `<div class="agent-list">
         ${items
           .map((item) => {
-            const whenText = item.at !== null ? formatRelativeAgo(item.at, nowMs) : '最近紀錄'
+            const whenText = item.at !== null ? formatRelativeAgo(item.at, nowMs, msg) : msg('最近紀錄')
             let rightControl = ''
             if (item.copyCmd) {
               const isCopied = state.copiedKey === item.copyCmd
-              rightControl = `<button type="button" class="btn is-compact" data-copy="${esc(item.copyCmd)}">${isCopied ? '已複製' : esc(item.copyLabel)}</button>`
+              rightControl = `<button type="button" class="btn is-compact" data-copy="${esc(item.copyCmd)}">${isCopied ? msg('已複製') : esc(item.copyLabel)}</button>`
             } else if (item.status) {
               const stCls = item.status === 'done' || item.status === 'accepted' ? 'is-ok' : 'is-info'
-              rightControl = `<span class="chip ${stCls}">${esc(item.status === 'done' ? '已結案' : '待回報')}</span>`
+              rightControl = `<span class="chip ${stCls}">${esc(item.status === 'done' ? msg('已結案') : msg('待回報'))}</span>`
             }
             return `
               <div class="feed-row">
@@ -423,12 +428,12 @@ function renderActivityFeedSection() {
           })
           .join('')}
       </div>`
-    : `<div class="empty-box">尚無交接、存檔或調度紀錄。</div>`
+    : `<div class="empty-box">${msg('尚無交接、存檔或調度紀錄。')}</div>`
 
   return `
     <div class="section-block">
       <div class="section-head">
-        <h2 class="section-title">近期動態</h2>
+        <h2 class="section-title">${msg('近期動態')}</h2>
       </div>
       ${bodyHtml}
     </div>
@@ -446,23 +451,23 @@ const DISPATCH_CHIPS = {
 function renderRouteSceneRow(row, nowMs) {
   const title = `${row.scene} · ${row.project}`
   let chip
-  if (!row.closed) chip = '<span class="chip">未結案</span>'
+  if (!row.closed) chip = `<span class="chip">${msg('未結案')}</span>`
   else chip = `<span class="chip ${row.qaOk ? 'is-ok' : 'is-warn'}">${esc(row.qa)}</span>`
   let flowText
   if (row.closed) {
-    flowText = row.delegated ? `${row.receiver} 交給 ${row.actual} 執行` : `${row.actual} 自己執行`
-    if (row.reviewer) flowText += row.reviewer === '自驗' ? '・自驗' : `・${row.reviewer} 複核`
+    flowText = row.delegated ? msg('{0} 交給 {1} 執行', row.receiver, row.actual) : msg('{0} 自己執行', row.actual)
+    if (row.reviewer) flowText += row.reviewer === msg('自驗') ? msg('・自驗') : msg('・{0} 複核', row.reviewer)
   } else {
-    flowText = `${row.receiver} 收到・建議 ${row.suggested || '無'}`
+    flowText = msg('{0} 收到・建議 {1}', row.receiver, row.suggested || msg('無'))
   }
   const notes = []
-  if (row.delegated) notes.push('<span class="chip is-info">交給其他代理</span>')
-  if (row.mismatch) notes.push(`<span class="chip">與建議不同（建議 ${esc(row.suggested)}）</span>`)
-  if (row.failed.length) notes.push(`<span class="chip is-warn">失敗換人 ${esc(row.failed.join('、'))}</span>`)
-  if (row.tokens) notes.push(`<span class="chip num" title="這次請求的主對話與派工合計">${esc(formatTokens(row.tokens))} token</span>`)
+  if (row.delegated) notes.push(`<span class="chip is-info">${msg('交給其他代理')}</span>`)
+  if (row.mismatch) notes.push(`<span class="chip">${msg('與建議不同（建議 {0}）', esc(row.suggested))}</span>`)
+  if (row.failed.length) notes.push(`<span class="chip is-warn">${msg('失敗換人 {0}', esc(row.failed.join(msg('、'))))}</span>`)
+  if (row.tokens) notes.push(`<span class="chip num" title="${msg('這次請求的主對話與派工合計')}">${msg('{0} token', esc(formatTokens(row.tokens)))}</span>`)
   if (row.dispatch) {
     const [cls, label] = DISPATCH_CHIPS[row.dispatch] || DISPATCH_CHIPS.unknown
-    notes.push(`<span class="chip ${cls}">${esc(label)}</span>`)
+    notes.push(`<span class="chip ${cls}">${esc(msg(label))}</span>`)
   }
   return `
     <div class="feed-row">
@@ -474,7 +479,7 @@ function renderRouteSceneRow(row, nowMs) {
       </div>
       <div class="feed-sub">
         <span class="live-task" title="${esc(flowText)}">${esc(flowText)}</span>
-        <span class="num">${esc(formatRelativeAgo(row.at, nowMs))}</span>
+        <span class="num">${esc(formatRelativeAgo(row.at, nowMs, msg))}</span>
       </div>
       ${notes.length ? `<div class="route-notes">${notes.join('')}</div>` : ''}
     </div>
@@ -485,40 +490,40 @@ function renderWhoWorkedSection() {
   const dash = state.dashboard
   const days = state.routeDays
   const toggle = `
-    <div class="route-days" role="group" aria-label="統計期間">
+    <div class="route-days" role="group" aria-label="${msg('統計期間')}">
       ${[7, 30]
         .map(
           (d) =>
-            `<button type="button" class="route-day-btn${d === days ? ' is-active' : ''}" data-action="route-days" data-days="${d}" aria-pressed="${d === days}">${d} 天</button>`,
+            `<button type="button" class="route-day-btn${d === days ? ' is-active' : ''}" data-action="route-days" data-days="${d}" aria-pressed="${d === days}">${msg('{0} 天', d)}</button>`,
         )
         .join('')}
     </div>`
   const head = `
     <div class="section-head">
-      <h2 class="section-title">誰在做事</h2>
+      <h2 class="section-title">${msg('誰在做事')}</h2>
       ${toggle}
     </div>`
 
   if (!dash?.routeHistory) {
-    const msg = dash?.routeHistoryError || '尚未載入調度紀錄。'
-    return `<div class="section-block">${head}<div class="empty-box">${esc(msg)}</div></div>`
+    const historyError = msg(dash?.routeHistoryError) || msg('尚未載入調度紀錄。')
+    return `<div class="section-block">${head}<div class="empty-box">${esc(historyError)}</div></div>`
   }
 
-  const summary = summarizeRouteHistory(dash.routeHistory, { days })
+  const summary = summarizeRouteHistory(dash.routeHistory, { days }, msg)
   const nowMs = Date.now()
   if (!summary.total) {
     return `<div class="section-block">${head}<div class="empty-box">${esc(summary.headline)}</div></div>`
   }
 
   const table = `
-    <div class="who-table" role="table" aria-label="各代理參與次數">
+    <div class="who-table" role="table" aria-label="${msg('各代理參與次數')}">
       <div class="who-row is-head" role="row">
-        <span role="columnheader">代理</span>
-        <span role="columnheader" title="使用者直接對它下指令的次數">收到</span>
-        <span role="columnheader" title="調度建議由它執行的次數">建議</span>
-        <span role="columnheader" title="結案回報中由它實際執行的次數">執行</span>
-        <span role="columnheader" title="擔任另一家的複核">複核</span>
-        <span role="columnheader" title="回報失敗後換人">失敗</span>
+        <span role="columnheader">${msg('代理')}</span>
+        <span role="columnheader" title="${msg('使用者直接對它下指令的次數')}">${msg('收到')}</span>
+        <span role="columnheader" title="${msg('調度建議由它執行的次數')}">${msg('建議')}</span>
+        <span role="columnheader" title="${msg('結案回報中由它實際執行的次數')}">${msg('執行')}</span>
+        <span role="columnheader" title="${msg('擔任另一家的複核')}">${msg('複核')}</span>
+        <span role="columnheader" title="${msg('回報失敗後換人')}">${msg('失敗')}</span>
       </div>
       ${summary.agents
         .map(
@@ -541,13 +546,13 @@ function renderWhoWorkedSection() {
   const hiddenClosed = closedRows.slice(4)
   const closedFold = hiddenClosed.length
     ? `<details class="fold">
-        <summary class="fold-summary"><span>其餘 ${hiddenClosed.length} 筆結案</span><span class="num">${hiddenClosed.length} 項</span></summary>
+        <summary class="fold-summary"><span>${msg('其餘 {0} 筆結案', hiddenClosed.length)}</span><span class="num">${msg('{0} 項', hiddenClosed.length)}</span></summary>
         <div class="agent-list">${hiddenClosed.map((r) => renderRouteSceneRow(r, nowMs)).join('')}</div>
       </details>`
     : ''
   const openFold = openRows.length
     ? `<details class="fold">
-        <summary class="fold-summary"><span>未結案 ${openRows.length} 筆（問答或未回報，不計入執行）</span><span class="num">${openRows.length} 項</span></summary>
+        <summary class="fold-summary"><span>${msg('未結案 {0} 筆（問答或未回報，不計入執行）', openRows.length)}</span><span class="num">${msg('{0} 項', openRows.length)}</span></summary>
         <div class="agent-list">${openRows.slice(0, 20).map((r) => renderRouteSceneRow(r, nowMs)).join('')}</div>
       </details>`
     : ''
@@ -570,39 +575,39 @@ function renderTokenSection() {
   const dash = state.dashboard
   if (!dash?.routeHistory) return ''
   const days = state.routeDays
-  const t = summarizeRouteTokens(dash.routeHistory, { days })
+  const t = summarizeRouteTokens(dash.routeHistory, { days }, msg)
   const head = `
     <div class="section-head">
-      <h2 class="section-title">Token 消耗</h2>
-      <span class="chip num" title="有 token 資料的請求數／全部請求數">${t.measured}/${t.records} 筆有資料</span>
+      <h2 class="section-title">${msg('Token 消耗')}</h2>
+      <span class="chip num" title="${msg('有 token 資料的請求數／全部請求數')}">${msg('{0}/{1} 筆有資料', t.measured, t.records)}</span>
     </div>`
   if (!t.rows.length) {
     return `<div class="section-block">${head}<div class="empty-box">${esc(t.headline)}</div></div>`
   }
   const notes = []
-  if (t.unmeasuredDispatches) notes.push(`${t.unmeasuredDispatches} 次派工找不到 worker 的本機紀錄（其他機器上的 worker，或 Cursor 這類不留本機用量的工具），未計入。`)
+  if (t.unmeasuredDispatches) notes.push(msg('{0} 次派工找不到 worker 的本機紀錄（其他機器上的 worker，或 Cursor 這類不留本機用量的工具），未計入。', t.unmeasuredDispatches))
   const priced = t.rows.filter((g) => typeof g.cost === 'number')
   if (priced.length) {
-    notes.push(`工具自報費用：${priced.map((g) => `${g.agent} ${g.count} 次 $${g.cost.toFixed(2)}`).join('、')}。`)
+    notes.push(msg('工具自報費用：{0}。', priced.map((g) => msg('{0} {1} 次 ${2}', g.agent, g.count, g.cost.toFixed(2))).join(msg('、'))))
   }
-  notes.push('數字來自本機對話紀錄，OpenCode 與 Kilo 讀各自的本機資料庫。快取讀取通常計價較低，訂閱方案不另計費。')
+  notes.push(msg('數字來自本機對話紀錄，OpenCode 與 Kilo 讀各自的本機資料庫。快取讀取通常計價較低，訂閱方案不另計費。'))
   return `
     <div class="section-block">
       ${head}
       <p class="who-headline">${esc(t.headline)}</p>
-      <div class="who-table" role="table" aria-label="各代理 token 用量">
+      <div class="who-table" role="table" aria-label="${msg('各代理 token 用量')}">
         <div class="tok-row is-head" role="row">
-          <span role="columnheader">對象</span>
-          <span role="columnheader" title="未命中快取的輸入，含快取寫入">新輸入</span>
-          <span role="columnheader" title="從快取讀取的輸入，通常計價較低">快取</span>
-          <span role="columnheader">輸出</span>
-          <span role="columnheader">合計</span>
+          <span role="columnheader">${msg('對象')}</span>
+          <span role="columnheader" title="${msg('未命中快取的輸入，含快取寫入')}">${msg('新輸入')}</span>
+          <span role="columnheader" title="${msg('從快取讀取的輸入，通常計價較低')}">${msg('快取')}</span>
+          <span role="columnheader">${msg('輸出')}</span>
+          <span role="columnheader">${msg('合計')}</span>
         </div>
         ${t.rows
           .map(
             (g) => `
           <div class="tok-row" role="row">
-            <span class="who-agent" role="cell" title="${esc(`${g.agent}・${g.kind}・${g.count} 次`)}">${esc(g.agent)}<span class="tok-kind">${esc(g.kind)}</span></span>
+            <span class="who-agent" role="cell" title="${esc(msg('{0}・{1}・{2} 次', g.agent, g.kind, g.count))}">${esc(g.agent)}<span class="tok-kind">${esc(g.kind)}</span></span>
             <span class="num" role="cell">${esc(formatTokens(g.input))}</span>
             <span class="num" role="cell">${esc(formatTokens(g.cached))}</span>
             <span class="num" role="cell">${esc(formatTokens(g.output))}</span>
@@ -650,7 +655,7 @@ function renderAutoMatrixSection() {
     return `
       <div class="section-block">
         <div class="section-head">
-          <h2 class="section-title">四職能自動派工</h2>
+          <h2 class="section-title">${msg('四職能自動派工')}</h2>
         </div>
         <div class="skeleton-block is-tall"></div>
       </div>
@@ -658,18 +663,18 @@ function renderAutoMatrixSection() {
   }
 
   if (!hasAnySnap) {
-    const errMsg = state.requestError || dash?.snapshotError || '尚未載入目前工作區的自動派工。'
+    const errMsg = msg(state.requestError || dash?.snapshotError) || msg('尚未載入目前工作區的自動派工。')
     return `
       <div class="section-block">
         <div class="section-head">
-          <h2 class="section-title">四職能自動派工</h2>
-          <span class="chip is-crit">未連線</span>
+          <h2 class="section-title">${msg('四職能自動派工')}</h2>
+          <span class="chip is-crit">${msg('未連線')}</span>
         </div>
         <div class="empty-box">
           <div>${esc(errMsg)}</div>
           <div class="actions-row">
-            <button type="button" class="btn is-accent" data-action="refresh">重新整理</button>
-            <button type="button" class="btn" data-action="goto-manual">改用 JSON 匯入</button>
+            <button type="button" class="btn is-accent" data-action="refresh">${msg('重新整理')}</button>
+            <button type="button" class="btn" data-action="goto-manual">${msg('改用 JSON 匯入')}</button>
           </div>
         </div>
       </div>
@@ -679,7 +684,7 @@ function renderAutoMatrixSection() {
   const byRole = new Map(matrixList.map((m) => [m.role, m]))
   const rowsHtml = MATRIX_ROLES.map((role) => {
     const entry = byRole.get(role) ?? { role, snapshot: null }
-    const row = summarizeMatrixRow(role, entry.snapshot)
+    const row = summarizeMatrixRow(role, entry.snapshot, msg)
 
     let rightHtml = `<span class="chip">${esc(row.badgeText)}</span>`
     if (row.statusKind === 'ready' && row.primary) {
@@ -696,7 +701,7 @@ function renderAutoMatrixSection() {
     }
 
     const publicHtml = row.publicAgents.length
-      ? `<span class="matrix-public">${esc(row.publicScopeLabel)}：${esc(row.publicAgents.join(' / '))}</span>`
+      ? `<span class="matrix-public">${msg('{0}：{1}', esc(row.publicScopeLabel), esc(row.publicAgents.join(' / ')))}</span>`
       : ''
 
     return `
@@ -716,15 +721,15 @@ function renderAutoMatrixSection() {
     `
   }).join('')
 
-  const diag = diagnoseGap(dash?.snapshot)
+  const diag = diagnoseGap(dash?.snapshot, msg)
   const headAction = diag.hasUnknownCoreQuota
-    ? '<button type="button" class="btn is-compact" data-action="refresh">重新偵測額度</button>'
-    : '<span class="chip">預設私有</span>'
+    ? `<button type="button" class="btn is-compact" data-action="refresh">${msg('重新偵測額度')}</button>`
+    : `<span class="chip">${msg('預設私有')}</span>`
 
   return `
     <div class="section-block">
       <div class="section-head">
-        <h2 class="section-title">四職能自動派工</h2>
+        <h2 class="section-title">${msg('四職能自動派工')}</h2>
         ${headAction}
       </div>
       <div class="agent-list">${rowsHtml}</div>
@@ -735,40 +740,36 @@ function renderAutoMatrixSection() {
 function renderSimulatorControls() {
   const roleOptions = ROLE_OPTIONS.map(
     (o) =>
-      `<option value="${esc(o.value)}"${o.value === state.simRole ? ' selected' : ''}>${esc(o.label)}</option>`,
+      `<option value="${esc(o.value)}"${o.value === state.simRole ? ' selected' : ''}>${esc(msg(o.label))}</option>`,
   ).join('')
   const sizeOptions = SIZE_OPTIONS.map(
     (o) =>
-      `<option value="${esc(o.value)}"${o.value === state.simSize ? ' selected' : ''}>${esc(o.label)}</option>`,
+      `<option value="${esc(o.value)}"${o.value === state.simSize ? ' selected' : ''}>${esc(msg(o.label))}</option>`,
   ).join('')
 
   return `
     <div class="controls-grid">
       <label class="field">
-        <span class="field-label">任務角色</span>
+        <span class="field-label">${msg('任務角色')}</span>
         <select id="sim-role-select" class="select-input">${roleOptions}</select>
       </label>
       <label class="field">
-        <span class="field-label">任務規模</span>
+        <span class="field-label">${msg('任務規模')}</span>
         <select id="sim-size-select" class="select-input">${sizeOptions}</select>
       </label>
     </div>
     <div class="toggle-strip">
       <div class="toggle-copy">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          ${
-            state.simPublic
+          ${state.simPublic
               ? '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>'
-              : '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>'
-          }
+              : '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>'}
         </svg>
         <div class="toggle-text">
-          <div class="toggle-title">公開低風險模式</div>
-          <div class="toggle-desc">${
-            state.simPublic
-              ? '已開放免費與本機模型參與低風險任務'
-              : '僅限私有訂閱代理，免費池維持鎖定'
-          }</div>
+          <div class="toggle-title">${msg('公開低風險模式')}</div>
+          <div class="toggle-desc">${state.simPublic
+              ? msg('已開放免費與本機模型參與低風險任務')
+              : msg('僅限私有訂閱代理，免費池維持鎖定')}</div>
         </div>
       </div>
       <button
@@ -777,7 +778,7 @@ function renderSimulatorControls() {
         role="switch"
         class="switch-btn"
         aria-checked="${state.simPublic ? 'true' : 'false'}"
-        aria-label="試算公開低風險模式"
+        aria-label="${msg('試算公開低風險模式')}"
       ></button>
     </div>
   `
@@ -785,22 +786,22 @@ function renderSimulatorControls() {
 
 function renderVerdict(snap, snapError) {
   if (!snap) {
-    const errMsg = snapError || '尚未取得試算結果。'
+    const errMsg = msg(snapError) || msg('尚未取得試算結果。')
     return `
       <div class="verdict is-error">
         <div class="verdict-head">
-          <h2 class="verdict-title">無法完成情境試算</h2>
-          <span class="chip is-crit">失敗</span>
+          <h2 class="verdict-title">${msg('無法完成情境試算')}</h2>
+          <span class="chip is-crit">${msg('失敗')}</span>
         </div>
         <div class="diag-list">${esc(errMsg)}</div>
       </div>
     `
   }
 
-  const diag = diagnoseGap(snap)
+  const diag = diagnoseGap(snap, msg)
   const isReady = snap.missing === 0 && snap.plan.length > 0
   const verdictTone = isReady ? 'is-ready' : 'is-gap'
-  const badgeText = isReady ? '人選齊備' : `缺 ${snap.missing} 位`
+  const badgeText = isReady ? msg('人選齊備') : msg('缺 {0} 位', snap.missing)
   const badgeClass = isReady ? 'is-ok' : 'is-warn'
 
   const slotsHtml =
@@ -815,11 +816,11 @@ function renderVerdict(snap, snapError) {
               const rightMeta = entry?.model
                 ? `<span class="code-tag">${esc(entry.model)}</span>`
                 : mins !== null
-                  ? `<span class="chip is-ok num">剩 ${esc(Math.round(mins))}%</span>`
-                  : '<span class="chip is-info">已就緒</span>'
+                  ? `<span class="chip is-ok num">${msg('剩 {0}%', esc(Math.round(mins)))}</span>`
+                  : `<span class="chip is-info">${msg('已就緒')}</span>`
               return `
                 <div class="slot-row">
-                  <span class="slot-role">${esc(SLOT_LABELS[idx] || '支援')}</span>
+                  <span class="slot-role">${esc(msg(SLOT_LABELS[idx]) || msg('支援'))}</span>
                   <div class="slot-agent">
                     <span>${esc(name)}</span>
                     ${rightMeta}
@@ -841,14 +842,14 @@ function renderVerdict(snap, snapError) {
   const simActionButtons = []
   if (diag.canUnlockPublic && !state.manualSnapshot) {
     simActionButtons.push(
-      `<button type="button" class="btn is-accent" data-action="sim-unlock-public">試算公開低風險（解鎖 ${esc(diag.unlockableAgents.join(' / '))}）</button>`,
+      `<button type="button" class="btn is-accent" data-action="sim-unlock-public">${msg('試算公開低風險（解鎖 {0}）', esc(diag.unlockableAgents.join(' / ')))}</button>`,
     )
   }
 
   return `
     <div class="verdict ${verdictTone}">
       <div class="verdict-head">
-        <h2 class="verdict-title">${isReady ? '試算人選就緒' : '此情境尚缺人選'}</h2>
+        <h2 class="verdict-title">${isReady ? msg('試算人選就緒') : msg('此情境尚缺人選')}</h2>
         <span class="chip ${badgeClass} num">${esc(badgeText)}</span>
       </div>
       ${slotsHtml}
@@ -867,12 +868,12 @@ function renderCoreRows(core) {
       const fillCls = pct !== null ? toneClassFromLevel(level) : 'is-unknown'
       const widthStyle = pct !== null ? `width:${pct}%` : 'width:100%'
       const statusText = entry.reason
-        ? entry.reason
+        ? msg(entry.reason)
         : entry.lead === false
-          ? '僅複核'
-          : '可主責'
+          ? msg('僅複核')
+          : msg('可主責')
       const chipCls = badgeClassFromReason(entry.reason, pct)
-      const rightLabel = pct !== null ? `剩 ${pct}%` : '額度未知'
+      const rightLabel = pct !== null ? msg('剩 {0}%', pct) : msg('額度未知')
       return `
         <div class="agent-row">
           <div class="agent-row-top">
@@ -894,7 +895,7 @@ function renderCoreRows(core) {
   return `
     <div class="section-block">
       <div class="section-head">
-        <h2 class="section-title">主力訂閱</h2>
+        <h2 class="section-title">${msg('主力訂閱')}</h2>
       </div>
       <div class="agent-list">${rowsHtml}</div>
     </div>
@@ -911,10 +912,10 @@ function renderFreePoolRows(freePool) {
         ? 'is-info'
         : badgeClassFromReason(entry.reason, null)
       const statusLabel = !entry.reason
-        ? '可用'
+        ? msg('可用')
         : isPublicLock
-          ? '公開低風險就緒'
-          : entry.reason
+          ? msg('公開低風險就緒')
+          : msg(entry.reason)
       const rolesHtml =
         Array.isArray(entry.roles) && entry.roles.length
           ? `<div class="role-tags">${entry.roles.map((r) => `<span class="role-tag">${esc(r)}</span>`).join('')}</div>`
@@ -929,7 +930,7 @@ function renderFreePoolRows(freePool) {
             <span class="chip ${badgeCls}">${esc(statusLabel)}</span>
           </div>
           <div class="agent-row-meta">
-            ${entry.model ? `<span class="code-tag">${esc(entry.model)}</span>` : '<span>使用預設模型</span>'}
+            ${entry.model ? `<span class="code-tag">${esc(entry.model)}</span>` : `<span>${msg('使用預設模型')}</span>`}
             ${rolesHtml}
           </div>
         </div>
@@ -940,7 +941,7 @@ function renderFreePoolRows(freePool) {
   return `
     <div class="section-block">
       <div class="section-head">
-        <h2 class="section-title">免費與備援池</h2>
+        <h2 class="section-title">${msg('免費與備援池')}</h2>
       </div>
       <div class="agent-list">${rowsHtml}</div>
     </div>
@@ -955,7 +956,7 @@ function renderInactiveFold(inactive) {
         <div class="agent-row">
           <div class="agent-row-top">
             <span class="agent-name">${esc(name)}</span>
-            <span class="chip">${esc(entry.reason || '未啟用')}</span>
+            <span class="chip">${esc(msg(entry.reason) || msg('未啟用'))}</span>
           </div>
         </div>
       `,
@@ -964,8 +965,8 @@ function renderInactiveFold(inactive) {
   return `
     <details class="fold">
       <summary class="fold-summary">
-        <span>未登記或受政策排除</span>
-        <span class="num">${inactive.length} 項</span>
+        <span>${msg('未登記或受政策排除')}</span>
+        <span class="num">${msg('{0} 項', inactive.length)}</span>
       </summary>
       <div class="agent-list">${items}</div>
     </details>
@@ -991,11 +992,11 @@ function renderInsightsSection() {
           <div class="agent-row">
             <div class="agent-row-top">
               <span class="agent-name">${esc(a.agent)} · ${esc(a.role)}</span>
-              <span class="chip is-ok num">通過 ${passPct}</span>
+              <span class="chip is-ok num">${msg('通過 {0}', passPct)}</span>
             </div>
             <div class="agent-row-meta num">
-              <span>${esc(a.model || a.backend)} · ${a.n} 次</span>
-              <span>返工 ${reworkPct}</span>
+              <span>${msg('{0} · {1} 次', esc(a.model || a.backend), a.n)}</span>
+              <span>${msg('返工 {0}', reworkPct)}</span>
             </div>
           </div>
         `
@@ -1003,34 +1004,34 @@ function renderInsightsSection() {
       .join('')
     insightsHtml = `
       <div class="metrics-grid">
-        <div class="metric-cell"><span class="metric-label">近 ${insights.days} 天任務</span><span class="metric-val num">${tasks}</span></div>
-        <div class="metric-cell"><span class="metric-label">已結案</span><span class="metric-val num">${closed}</span></div>
-        <div class="metric-cell"><span class="metric-label">首選採用率</span><span class="metric-val num">${esc(adoptText)}</span></div>
-        <div class="metric-cell"><span class="metric-label">異常派送</span><span class="metric-val num">${counts.delivery_issues ?? 0}</span></div>
+        <div class="metric-cell"><span class="metric-label">${msg('近 {0} 天任務', insights.days)}</span><span class="metric-val num">${tasks}</span></div>
+        <div class="metric-cell"><span class="metric-label">${msg('已結案')}</span><span class="metric-val num">${closed}</span></div>
+        <div class="metric-cell"><span class="metric-label">${msg('首選採用率')}</span><span class="metric-val num">${esc(adoptText)}</span></div>
+        <div class="metric-cell"><span class="metric-label">${msg('異常派送')}</span><span class="metric-val num">${counts.delivery_issues ?? 0}</span></div>
       </div>
       ${agentRows ? `<div class="agent-list">${agentRows}</div>` : ''}
     `
   } else {
     const tip =
-      insights?.tips?.[0] ||
-      '在專案終端機使用 swarm route begin 與 done 結案後，會累積通過率與返工統計。'
-    insightsHtml = `<div class="empty-box"><div>近 30 天尚無驗收成效樣本。</div><div class="toggle-desc">${esc(tip)}</div></div>`
+      msg(insights?.tips?.[0]) ||
+      msg('在專案終端機使用 swarm route begin 與 done 結案後，會累積通過率與返工統計。')
+    insightsHtml = `<div class="empty-box"><div>${msg('近 30 天尚無驗收成效樣本。')}</div><div class="toggle-desc">${esc(tip)}</div></div>`
   }
 
   return `
     <div class="section-block">
-      <div class="section-head"><h2 class="section-title">近 30 天調度成效</h2></div>
+      <div class="section-head"><h2 class="section-title">${msg('近 30 天調度成效')}</h2></div>
       ${insightsHtml}
     </div>
   `
 }
 
 function renderSimulatorFold() {
-  let resultHtml = '<div class="toggle-desc">調整上方條件後，會自動試算該情境的推薦人選。</div>'
+  let resultHtml = `<div class="toggle-desc">${msg('調整上方條件後，會自動試算該情境的推薦人選。')}</div>`
   if (state.simLoading) {
     resultHtml = '<div class="skeleton-block"></div>'
   } else if (state.simError) {
-    resultHtml = `<div class="error-text">${esc(state.simError)}</div>`
+    resultHtml = `<div class="error-text">${esc(msg(state.simError))}</div>`
   } else if (state.simSnapshot) {
     resultHtml = renderVerdict(state.simSnapshot, null)
   }
@@ -1038,8 +1039,8 @@ function renderSimulatorFold() {
   return `
     <details id="sim-fold" class="fold"${state.simOpen ? ' open' : ''}>
       <summary class="fold-summary">
-        <span>進階情境試算</span>
-        <span class="toggle-desc">自訂職能 / 規模 / 公開</span>
+        <span>${msg('進階情境試算')}</span>
+        <span class="toggle-desc">${msg('自訂職能 / 規模 / 公開')}</span>
       </summary>
       <div class="fold-body">
         <div class="sim-controls">${renderSimulatorControls()}</div>
@@ -1053,15 +1054,15 @@ function renderManualImportFold() {
   return `
     <details id="manual-fold" class="fold"${state.manualError || state.manualSnapshot ? ' open' : ''}>
       <summary class="fold-summary">
-        <span>手動匯入快照 JSON（離線備用）</span>
+        <span>${msg('手動匯入快照 JSON（離線備用）')}</span>
       </summary>
       <div class="fold-body">
         <div class="code-block">swarm route recommend tests large --backend orca --json</div>
-        <textarea id="manual-json" class="textarea-input" placeholder="貼上完整的調度快照 JSON…">${esc(state.manualDraft)}</textarea>
-        ${state.manualError ? `<div class="error-text">${esc(state.manualError)}</div>` : ''}
+        <textarea id="manual-json" class="textarea-input" placeholder="${msg('貼上完整的調度快照 JSON…')}">${esc(state.manualDraft)}</textarea>
+        ${state.manualError ? `<div class="error-text">${esc(msg(state.manualError))}</div>` : ''}
         <div class="actions-row">
-          <button type="button" class="btn is-accent" data-action="apply-manual">檢視快照</button>
-          ${state.manualSnapshot ? '<button type="button" class="btn" data-action="clear-manual">切回自動更新</button>' : ''}
+          <button type="button" class="btn is-accent" data-action="apply-manual">${msg('檢視快照')}</button>
+          ${state.manualSnapshot ? `<button type="button" class="btn" data-action="clear-manual">${msg('切回自動更新')}</button>` : ''}
         </div>
       </div>
     </details>
@@ -1077,8 +1078,8 @@ function renderRoutingTab() {
     host.innerHTML = `
       <div class="stack-md">
         <div class="manual-banner">
-          <span>目前檢視手動匯入快照（${esc(state.manualSnapshot.role)} · ${esc(state.manualSnapshot.size)}）</span>
-          <button type="button" class="btn is-compact" data-action="clear-manual">切回自動更新</button>
+          <span>${msg('目前檢視手動匯入快照（{0} · {1}）', esc(state.manualSnapshot.role), esc(state.manualSnapshot.size))}</span>
+          <button type="button" class="btn is-compact" data-action="clear-manual">${msg('切回自動更新')}</button>
         </div>
         ${renderVerdict(state.manualSnapshot, null)}
         ${renderCoreRows(groups.core)}
@@ -1135,7 +1136,7 @@ function renderGaugeSvg(leftPct, level) {
   const safePct = leftPct === null ? 0 : Math.max(0, Math.min(100, leftPct))
   const offset = c * (1 - safePct / 100)
   const arcCls = leftPct === null ? '' : toneClassFromLevel(level)
-  const centerLabel = leftPct === null ? '未知' : `${safePct}%`
+  const centerLabel = leftPct === null ? msg('未知') : `${safePct}%`
   return `
     <div class="gauge-wrap">
       <svg class="gauge-svg" width="64" height="64" viewBox="0 0 64 64" aria-hidden="true">
@@ -1151,7 +1152,7 @@ function renderGaugeSvg(leftPct, level) {
       </svg>
       <div class="gauge-center">
         <span class="gauge-pct num">${esc(centerLabel)}</span>
-        <span class="gauge-sub">${leftPct === null ? '狀態' : '最低剩餘'}</span>
+        <span class="gauge-sub">${leftPct === null ? msg('狀態') : msg('最低剩餘')}</span>
       </div>
     </div>
   `
@@ -1175,8 +1176,8 @@ function renderQuotaTab() {
   if (!usage || !Array.isArray(usage.providers) || usage.providers.length === 0) {
     host.innerHTML = `
       <div class="empty-box">
-        <div>${esc(state.dashboard?.usageError || '尚無三家訂閱額度快取。')}</div>
-        <div><button type="button" class="btn is-accent" data-action="refresh">立即檢查額度</button></div>
+        <div>${esc(msg(state.dashboard?.usageError) || msg('尚無三家訂閱額度快取。'))}</div>
+        <div><button type="button" class="btn is-accent" data-action="refresh">${msg('立即檢查額度')}</button></div>
       </div>
     `
     return
@@ -1189,7 +1190,7 @@ function renderQuotaTab() {
       const leftList = windows.map((w) => computeRemainingPct(w.pct))
       const worstLeft = leftList.length ? Math.min(...leftList) : null
       const worstLevel = worstLeft !== null ? levelFromRemaining(worstLeft) : 'ok'
-      const tierLabel = worstLeft !== null ? quotaTierLabel(worstLeft) : p.status
+      const tierLabel = worstLeft !== null ? quotaTierLabel(worstLeft, msg) : p.status
       const chipCls = worstLeft !== null ? toneClassFromLevel(worstLevel) : ''
 
       const winRows = windows.length
@@ -1198,25 +1199,25 @@ function renderQuotaTab() {
               const left = computeRemainingPct(w.pct)
               const lvl = levelFromRemaining(left)
               const fillCls = toneClassFromLevel(lvl)
-              const resetText = w.resets_at ? formatCountdown(w.resets_at, nowMs) : '未觸發或無重置時間'
+              const resetText = w.resets_at ? formatCountdown(w.resets_at, nowMs, msg) : msg('未觸發或無重置時間')
               return `
                 <div class="window-row">
                   <div class="window-labels">
-                    <span class="window-name">${esc(w.label)}</span>
-                    <span class="num">剩 ${left}%</span>
+                    <span class="window-name">${esc(usageText(w.label, msg))}</span>
+                    <span class="num">${msg('剩 {0}%', left)}</span>
                   </div>
                   <div class="energy-track">
                     <div class="energy-fill ${fillCls}" style="width:${left}%"></div>
                   </div>
                   <div class="window-meta">
                     <span class="num" data-reset-at="${w.resets_at ?? ''}">${esc(resetText)}</span>
-                    <span class="num">已用 ${Math.round(w.pct)}%</span>
+                    <span class="num">${msg('已用 {0}%', Math.round(w.pct))}</span>
                   </div>
                 </div>
               `
             })
             .join('')
-        : '<div class="toggle-desc">目前沒有可讀取的額度窗口</div>'
+        : `<div class="toggle-desc">${msg('目前沒有可讀取的額度窗口')}</div>`
 
       return `
         <div class="quota-block">
@@ -1230,7 +1231,7 @@ function renderQuotaTab() {
               ${winRows}
             </div>
           </div>
-          ${p.note ? `<div class="provider-note">${esc(p.note)}</div>` : ''}
+          ${p.note ? `<div class="provider-note">${esc(usageText(p.note, msg))}</div>` : ''}
         </div>
       `
     })
@@ -1239,12 +1240,24 @@ function renderQuotaTab() {
   host.innerHTML = `
     <div class="stack-md">
       ${blocks}
-      <div class="legend-strip num">≥70% 充裕 · ≥40% 正常 · ≥20% 節用 · &lt;20% 僅關鍵 · ≤5% 停派</div>
+      <div class="legend-strip num">${msg('≥70% 充裕 · ≥40% 正常 · ≥20% 節用 · &lt;20% 僅關鍵 · ≤5% 停派')}</div>
     </div>
   `
 }
 
 function renderAll() {
+  document.documentElement.lang = locale
+  for (const el of document.querySelectorAll('[data-i18n]')) {
+    el.textContent = msg(el.dataset.i18n)
+  }
+  for (const el of document.querySelectorAll('[data-label]')) {
+    el.setAttribute('aria-label', msg(el.dataset.label))
+  }
+  document.getElementById('refresh-btn').title = msg('重新偵測動態、調度與額度')
+  for (const el of document.querySelectorAll('[data-locale]')) {
+    el.classList.toggle('is-active', el.dataset.locale === locale)
+    el.setAttribute('aria-pressed', String(el.dataset.locale === locale))
+  }
   updateHeader()
   updateQuotaTabIndicator()
   document.querySelectorAll('.tab-btn').forEach((btn) => {
@@ -1422,6 +1435,14 @@ async function copyText(text) {
 }
 
 function wireStaticListeners() {
+  for (const el of document.querySelectorAll('[data-locale]')) {
+    el.addEventListener('click', () => {
+      locale = el.dataset.locale
+      msg = translator(locale)
+      persistPrefs()
+      renderAll()
+    })
+  }
   document.getElementById('refresh-btn')?.addEventListener('click', () => {
     void fetchDashboard(true)
   })
@@ -1496,6 +1517,7 @@ function wireStaticListeners() {
       const fold = document.getElementById('manual-fold')
       if (fold instanceof HTMLDetailsElement) fold.open = true
     } else if (action === 'apply-manual') {
+      // Store the source error key so it can be translated again on a locale change.
       const parsed = parseSnapshotSafe(state.manualDraft)
       if (!parsed.ok) {
         state.manualError = parsed.error
@@ -1560,7 +1582,7 @@ function startCountdownTicker() {
         if (!raw) return
         const sec = Number(raw)
         if (Number.isFinite(sec)) {
-          el.textContent = formatCountdown(sec, nowMs)
+          el.textContent = formatCountdown(sec, nowMs, msg)
         }
       })
     } else if (state.tab === 'overview') {
@@ -1569,7 +1591,7 @@ function startCountdownTicker() {
         if (!raw) return
         const started = Number(raw)
         if (Number.isFinite(started)) {
-          el.textContent = formatElapsed(started, nowMs)
+          el.textContent = formatElapsed(started, nowMs, msg)
         }
       })
     }

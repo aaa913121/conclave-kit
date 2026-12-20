@@ -73,7 +73,15 @@ AGY_STALE = 300
 CODEX_FRESH = 60
 CODEX_RPC_TIMEOUT = 1.2
 TOTAL_BUDGET = float(os.environ.get("CONCLAVE_USAGE_BUDGET") or 1.8)  # the whole run, caches and log scans included
-WINDOW_LABEL = {300: "5 小時", 1440: "1 天", 10080: "週"}
+# Keep the original labels in JSON and when imported by routing readers.
+if __name__ == "__main__" and "--json" not in sys.argv:
+    from i18n import t
+else:
+    def t(key, *args):
+        return key.format(*args) if args else key
+
+
+WINDOW_LABEL = {300: t('5 小時'), 1440: t('1 天'), 10080: t('週')}
 GROUP_LABEL = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude/GPT"}
 
 
@@ -82,12 +90,12 @@ GROUP_LABEL = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude/GPT"}
 def ago(ts, now):
     s = max(0, int(now - ts))
     if s < 90:
-        return "剛剛"
+        return t('剛剛')
     if s < 5400:
-        return f"{s // 60} 分鐘前"
+        return t('{0} 分鐘前', s // 60)
     if s < 172800:
-        return f"{s // 3600} 小時前"
-    return f"{s // 86400} 天前"
+        return t('{0} 小時前', s // 3600)
+    return t('{0} 天前', s // 86400)
 
 
 def level(pct):
@@ -121,9 +129,9 @@ def window(label, used, resets, now, flags):
 def provider(pid, name, windows, note, flags):
     windows = [w for w in windows if w]
     if not windows:
-        return unavailable(pid, name, note + "，但裡面沒有可讀的用量")
+        return unavailable(pid, name, note + t('，但裡面沒有可讀的用量'))
     if "reset" in flags:
-        note += "；有 window 已過重置時間、之後沒新資料，記 0"
+        note += t('；有 window 已過重置時間、之後沒新資料，記 0')
     return {"id": pid, "name": name, "status": "ok", "windows": windows, "note": note}
 
 
@@ -160,7 +168,7 @@ def claude(now):
     # A panel explicitly targeting a PM must not silently display another terminal's snapshot.
     required = bool(os.environ.get("CONCLAVE_CLAUDE_TERMINAL"))
     if required and not scoped:
-        return unavailable("claude", name, "無法辨識 PM 終端機")
+        return unavailable("claude", name, t('無法辨識 PM 終端機'))
     best = (None, 0, None)
     for path in ([scoped] if scoped and (required or scoped.is_file()) else CLAUDE_CACHES):
         data, mtime = read_json(path)
@@ -171,17 +179,17 @@ def claude(now):
     rl, at, source = best
     if not rl:
         if required:
-            return unavailable("claude", name, "尚未收到 PM 狀態列用量")
-        return unavailable("claude", name, "還沒有狀態列資料：Claude Code 需 2.1.x 以上、狀態列接上 swarm/statusline-tap，且跑過一回合")
+            return unavailable("claude", name, t('尚未收到 PM 狀態列用量'))
+        return unavailable("claude", name, t('還沒有狀態列資料：Claude Code 需 2.1.x 以上、狀態列接上 swarm/statusline-tap，且跑過一回合'))
     flags = set()
     ws = []
-    for key, label in (("five_hour", "5 小時"), ("seven_day", "週")):
+    for key, label in (("five_hour", t('5 小時')), ("seven_day", t('週'))):
         b = rl.get(key)
         if not isinstance(b, dict):
             continue
         ws.append(window(label, b.get("used_percentage"), b.get("resets_at") or b.get("reset_at"), now, flags))
-    label = "PM 狀態列" if required else "本機終端狀態列" if source == scoped else "Claude Code 共用狀態列"
-    return provider("claude", name, ws, f"{label}（{ago(at, now)}）", flags)
+    label = t('PM 狀態列') if required else t('本機終端狀態列') if source == scoped else t('Claude Code 共用狀態列')
+    return provider("claude", name, ws, t('{0}（{1}）', label, ago(at, now)), flags)
 
 
 # ---------- Codex ----------
@@ -312,21 +320,21 @@ def codex(now):
             except OSError:
                 pass
         elif isinstance(cached, dict) and cached.get("rate_limits"):
-            live = (cached.get("at", 0), cached["rate_limits"], "Codex app-server（查詢失敗，用上次結果）")
+            live = (cached.get("at", 0), cached["rate_limits"], t('Codex app-server（查詢失敗，用上次結果）'))
     logged = codex_from_sessions() if CODEX_HOME.is_dir() else None
-    candidates = [c for c in (live, logged and (logged[0], logged[1], "Codex 對話紀錄")) if c]
+    candidates = [c for c in (live, logged and (logged[0], logged[1], t('Codex 對話紀錄'))) if c]
     if not candidates:
-        return unavailable("codex", name, "app-server 查不到額度（沒裝或沒登入 Codex？），對話紀錄裡也沒有")
+        return unavailable("codex", name, t('app-server 查不到額度（沒裝或沒登入 Codex？），對話紀錄裡也沒有'))
     at, rl, src = max(candidates, key=lambda c: c[0])
     flags, ws = set(), []
     for key in ("primary", "secondary"):
         b = rl.get(key) or {}
         minutes = b.get("window_minutes")
-        label = WINDOW_LABEL.get(minutes, f"{minutes} 分鐘" if minutes else key)
+        label = WINDOW_LABEL.get(minutes, t('{0} 分鐘', minutes) if minutes else key)
         ws.append(window(label, b.get("used_percent"), b.get("resets_at"), now, flags))
-    note = f"{src}（{ago(at, now)}）"
+    note = t('{0}（{1}）', src, ago(at, now))
     if rl.get("plan_type"):
-        note += f"，方案 {rl['plan_type']}"
+        note += t('，方案 {0}', rl['plan_type'])
     return provider("codex", name, ws, note, flags)
 
 
@@ -385,9 +393,9 @@ def agy(now):
     kicked = AGY.is_file() and now - mtime > AGY_STALE and agy_kick()
     if not data:
         if not AGY.is_file():
-            return unavailable("agy", name, f"找不到 {AGY}，也沒有用量快取")
-        return unavailable("agy", name, "還沒有用量快取，已在背景跑 agy usage，約 5 秒後再查" if kicked
-                           else "還沒有用量快取，背景刷新沒啟動成功")
+            return unavailable("agy", name, t('找不到 {0}，也沒有用量快取', AGY))
+        return unavailable("agy", name, t('還沒有用量快取，已在背景跑 agy usage，約 5 秒後再查') if kicked
+                           else t('還沒有用量快取，背景刷新沒啟動成功'))
     flags, ws = set(), []
     for g in data["groups"]:
         gname = GROUP_LABEL.get(g.get("name"), g.get("name") or "?")
@@ -396,13 +404,13 @@ def agy(now):
             if b.get("disabled") or frac is None:
                 continue
             w = b.get("window")
-            label = f"{gname} " + {"5h": "5 小時", "weekly": "週", "daily": "1 天"}.get(w, str(w))
+            label = f"{gname} " + {"5h": t('5 小時'), "weekly": t('週'), "daily": t('1 天')}.get(w, str(w))
             try:
                 used = 100 * (1 - float(frac))
             except (TypeError, ValueError):
                 continue
             ws.append(window(label, used, b.get("reset_time"), now, flags))
-    note = f"agy usage（{ago(mtime, now)}）" + ("，背景更新中" if kicked else "")
+    note = t('agy usage（{0}）', ago(mtime, now)) + (t('，背景更新中') if kicked else "")
     return provider("agy", name, ws, note, flags)
 
 
@@ -412,7 +420,7 @@ def safe(fn, pid, name, now, box):
     try:
         box[pid] = fn(now)
     except Exception as e:  # 失敗不丟例外
-        box[pid] = unavailable(pid, name, f"讀取失敗：{type(e).__name__}")
+        box[pid] = unavailable(pid, name, t('讀取失敗：{0}', type(e).__name__))
 
 
 def main():
@@ -424,24 +432,24 @@ def main():
     jobs = [(claude, "claude", "Claude"), (codex, "codex", "Codex"), (agy, "agy", "agy")]
     box = {}
     threads = [threading.Thread(target=safe, args=(fn, pid, name, now, box), daemon=True) for fn, pid, name in jobs]
-    for t in threads:
-        t.start()
-    for t in threads:  # one shared deadline for all of them: whoever is not back in time is reported unavailable
-        t.join(max(0, TOTAL_BUDGET - (time.monotonic() - t0)))
-    out = {"at": int(now), "providers": [dict(box[pid]) if pid in box else unavailable(pid, name, "讀取逾時（超過總時間上限）")
+    for thread in threads:
+        thread.start()
+    for thread in threads:  # one shared deadline for all of them: whoever is not back in time is reported unavailable
+        thread.join(max(0, TOTAL_BUDGET - (time.monotonic() - t0)))
+    out = {"at": int(now), "providers": [dict(box[pid]) if pid in box else unavailable(pid, name, t('讀取逾時（超過總時間上限）'))
                                          for _, pid, name in jobs]}
     if "--json" in sys.argv:
         print(json.dumps(out, ensure_ascii=False))
         return
     for p in out["providers"]:
         if p["status"] != "ok":
-            print(f"{p['name']}: 無法取得 — {p['note']}")
+            print(t('{0}: 無法取得 — {1}', p['name'], p['note']))
             continue
         parts = []
         for w in p["windows"]:
-            r = time.strftime(" %m/%d %H:%M 重置", time.localtime(w["resets_at"])) if w["resets_at"] else ""
+            r = time.strftime(t(' %m/%d %H:%M 重置'), time.localtime(w["resets_at"])) if w["resets_at"] else ""
             parts.append(f"{w['label']} {w['pct']}%[{w['level']}]{r}")
-        print(f"{p['name']}: " + "；".join(parts) + f"  （{p['note']}）")
+        print(f"{p['name']}: " + t('；').join(parts) + t('  （{0}）', p['note']))
 
 
 if __name__ == "__main__":

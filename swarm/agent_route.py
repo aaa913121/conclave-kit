@@ -1,5 +1,6 @@
 """Project-scoped advisory routing. Never launch workers or call a model."""
 
+from i18n import t
 import argparse
 import fcntl
 import hashlib
@@ -87,7 +88,7 @@ def inventory(force=False):
             write_json(path, cache)
         except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
             if force:
-                print("Orca 查詢失敗，僅使用未過期快取", file=sys.stderr)
+                print(t('Orca 查詢失敗，僅使用未過期快取'), file=sys.stderr)
     return (
         cache.get("ids", []) if 0 <= now - cache.get("at", 0) < 3600 else []
     ), cache.get("at", 0)
@@ -467,34 +468,34 @@ def snapshot(args):
 
 def record(args, ap):
     if not re.fullmatch("[a-f0-9]{12}", args.id):
-        ap.error("調度 ID 格式錯誤")
+        ap.error(t('調度 ID 格式錯誤'))
     path = ROOT / (args.id + ".json")
     d = read_json(path, None)
     if not d or d.get("id") != args.id:
-        ap.error("此工作目錄沒有這筆調度")
+        ap.error(t('此工作目錄沒有這筆調度'))
     if args.action == "show":
         return d
     if args.action == "verify":
         if d["backend"] != "orca":
-            ap.error("只有 Orca 可對照 Dispatch")
+            ap.error(t('只有 Orca 可對照 Dispatch'))
         return verify(d)
     if d.get("board"):
-        ap.error("看板任務請使用 swarm task --done")
+        ap.error(t('看板任務請使用 swarm task --done'))
     if d.get("closed"):
-        ap.error("此調度已結案")
+        ap.error(t('此調度已結案'))
     agent = args.agent
     if agent not in d["eligible"]:
-        ap.error("執行者不在當次允許名單")
+        ap.error(t('執行者不在當次允許名單'))
     previous = d["attempts"]
     if any(x["agent"] == agent for x in previous):
-        ap.error("同一代理已登記失敗")
+        ap.error(t('同一代理已登記失敗'))
     ids = args.dispatch
     if len(set(ids)) != len(ids) or any(
         not re.fullmatch("[a-zA-Z0-9._:-]{3,140}", x)
         or any(x in e["dispatch"] for e in previous)
         for x in ids
     ):
-        ap.error("派工 ID 重複或格式不符")
+        ap.error(t('派工 ID 重複或格式不符'))
     now = int(time.time())
     row = d["rows"][agent]
     attempt = dict(
@@ -505,9 +506,9 @@ def record(args, ap):
         seconds=max(0, now - (previous[-1]["at"] if previous else d["ts"])),
     )
     if d["backend"] == "herdr" and ids:
-        ap.error("Herdr 不使用 Orca Dispatch")
+        ap.error(t('Herdr 不使用 Orca Dispatch'))
     if previous and row["extra"] != d["rows"][previous[0]["agent"]]["extra"]:
-        ap.error("跨成本類別需另開調度")
+        ap.error(t('跨成本類別需另開調度'))
     if args.action == "done":
         review = args.review
         if review not in ("self", "none"):
@@ -519,11 +520,11 @@ def record(args, ap):
                 or (review == "agy" and d["backend"] == "herdr")
                 or any(x["agent"] == review for x in previous)
             ):
-                ap.error("請使用另一個允許的正式複核者或 self / none")
+                ap.error(t('請使用另一個允許的正式複核者或 self / none'))
         if d["backend"] == "orca" and len(ids) < int(row["extra"]) + int(
             review not in ("self", "none")
         ):
-            ap.error("請附上實際派工的 --dispatch ID")
+            ap.error(t('請附上實際派工的 --dispatch ID'))
         attempt.update(
             qa=args.qa,
             review=review,
@@ -536,7 +537,7 @@ def record(args, ap):
         d.pop("next", None)
     else:
         if d["backend"] == "orca" and not ids:
-            ap.error("請附上失敗的 --dispatch ID")
+            ap.error(t('請附上失敗的 --dispatch ID'))
         attempt.update(qa="failed", reason=args.reason)
         seconds = 3600 if args.reason == "quota" else 900
         write_json(CONFIG / (agent + ".pause"), {"until": now + seconds})
@@ -612,18 +613,18 @@ def verify(d):
 
 def render(d):
     if "recent" in d:
-        print("目前工作目錄｜建議與回報")
+        print(t('目前工作目錄｜建議與回報'))
         for x in d["recent"]:
             print(
                 x["id"],
                 x["backend"],
                 x["role"],
-                " → ".join(x["plan"]) or "無人選",
-                x["result"],
+                " → ".join(x["plan"]) or t('無人選'),
+                t(x["result"]),
             )
         return
     if "stats" in d:
-        print("近 30 天自報｜代理 / 職能 / 件數 / 通過 / 返工 / 平均秒數（含等待）")
+        print(t('近 30 天自報｜代理 / 職能 / 件數 / 通過 / 返工 / 平均秒數（含等待）'))
         for a in d["stats"]:
             print(
                 a["agent"],
@@ -636,12 +637,12 @@ def render(d):
             )
         return
     if "verification" in d:
-        print(d["note"])
+        print(t(d["note"]))
         for i, w in d["verification"].items():
-            print(i, w or "未核實")
+            print(i, w or t('未核實'))
         return
-    print(d["project"], d["backend"], d["role"], d["size"], d.get("id", "預覽"))
-    print("建議（未派工）", " → ".join(d["plan"]) or "無可用人選", "缺額", d["missing"])
+    print(d["project"], d["backend"], d["role"], d["size"], d.get("id", t('預覽')))
+    print(t('建議（未派工）'), " → ".join(d["plan"]) or t('無可用人選'), t('缺額'), d["missing"])
     for n, r in d["rows"].items():
         windows = " / ".join(
             str(x["window"]) + " " + str(x["left"]) + "%" for x in r["windows"]
@@ -649,12 +650,12 @@ def render(d):
         print(
             n,
             windows or r["model"] or "—",
-            r["reason"] or ("主責候選" if r.get("lead") else "複核候選"),
+            t(r["reason"]) or (t('主責候選') if r.get("lead") else t('複核候選')),
         )
     for e in d["attempts"]:
-        print("回報", e["agent"], e["qa"], e.get("review", ""), *e["dispatch"])
+        print(t('回報'), e["agent"], e["qa"], e.get("review", ""), *e["dispatch"])
     if "next" in d:
-        print("確認前次工作停止後，建議轉交", d["next"] or "暫停，請 PM 核對")
+        print(t('確認前次工作停止後，建議轉交'), d["next"] or t('暫停，請 PM 核對'))
 
 
 def metric_flags(p):
@@ -666,14 +667,14 @@ def metric_flags(p):
 def nonnegative(value):
     n = int(value)
     if n < 0:
-        raise argparse.ArgumentTypeError("需為非負數")
+        raise argparse.ArgumentTypeError(t('需為非負數'))
     return n
 
 
 def amount(value):
     n = float(value)
     if not 0 <= n < float("inf"):
-        raise argparse.ArgumentTypeError("需為有限非負數")
+        raise argparse.ArgumentTypeError(t('需為有限非負數'))
     return n
 
 
@@ -687,7 +688,7 @@ def main(argv, config):
     configure(config)
     ap = argparse.ArgumentParser(
         prog="swarm route",
-        description="單一專案的代理分工建議與驗收紀錄。只查詢，不啟動代理。",
+        description=t('單一專案的代理分工建議與驗收紀錄。只查詢，不啟動代理。'),
     )
     sub = ap.add_subparsers(dest="action", required=True)
     for action in (
@@ -707,9 +708,9 @@ def main(argv, config):
             p.add_argument("size", choices=SIZES, nargs="?", default="normal")
             p.add_argument("--backend", choices=("herdr", "orca"), default="herdr")
             p.add_argument(
-                "--public", action="store_true", help="明確公開、非敏感、低風險"
+                "--public", action="store_true", help=t('明確公開、非敏感、低風險')
             )
-            p.add_argument("--refresh", action="store_true", help="重查 Orca 安裝清單")
+            p.add_argument("--refresh", action="store_true", help=t('重查 Orca 安裝清單'))
         elif action not in ("stats", "status"):
             p.add_argument("id")
             if action in ("done", "fail"):

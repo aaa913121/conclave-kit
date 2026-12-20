@@ -1,5 +1,6 @@
 """Local, project-scoped observations. Never retain message bodies or task titles."""
 
+from i18n import t
 import argparse
 import collections
 import contextlib
@@ -97,7 +98,7 @@ def observe(config, board, task, args=None, post=None):
             route.write_json(path, d)
     except Exception as error:
         # A committed board operation must never be retried because of analytics.
-        print("Insights 未寫入，請勿重派：" + type(error).__name__, file=sys.stderr)
+        print(t('Insights 未寫入，請勿重派：') + type(error).__name__, file=sys.stderr)
 
 
 def report(records, days):
@@ -218,16 +219,16 @@ def report(records, days):
 def main(argv, config):
     p = argparse.ArgumentParser(prog="swarm insights")
     p.add_argument("--days", type=int, default=30)
-    p.add_argument("--json", action="store_true", help="匯出彙總，不含任務與派工 ID")
+    p.add_argument("--json", action="store_true", help=t('匯出彙總，不含任務與派工 ID'))
     p.add_argument(
         "--clear-closed",
         action="store_true",
-        help="清除指定期間內開始且已結案的本專案紀錄",
+        help=t('清除指定期間內開始且已結案的本專案紀錄'),
     )
     p.add_argument("--yes", action="store_true")
     a = p.parse_args(argv)
     if not 1 <= a.days <= 36500 or a.clear_closed != a.yes:
-        p.error("天數 1–36500，清除須同時指定 --clear-closed --yes")
+        p.error(t('天數 1–36500，清除須同時指定 --clear-closed --yes'))
     with locked(config):
         records = list(route.records(time.time(), a.days))
         if a.clear_closed:
@@ -242,14 +243,14 @@ def main(argv, config):
         return
     c = collections.Counter(result["counts"])
     print(
-        f"近 {a.days} 天｜任務 {c['tasks']}　進行中 {c['open']}　結案 {c['closed']}　未驗收 {c['unassessed']}"
+        t('近 {0} 天｜任務 {1}\u3000進行中 {2}\u3000結案 {3}\u3000未驗收 {4}', a.days, c['tasks'], c['open'], c['closed'], c['unassessed'])
     )
     print(
-        f"首選採用 {c['adopted']}/{c['comparable']}（可比）　換人 {c['switched']}　派送異常 {c['delivery_issues']}/{c['recipients']}"
+        t('首選採用 {0}/{1}（可比）\u3000換人 {2}\u3000派送異常 {3}/{4}', c['adopted'], c['comparable'], c['switched'], c['delivery_issues'], c['recipients'])
     )
-    print("失敗原因", result["failures"] or "無回報")
+    print(t('失敗原因'), result["failures"] or t('無回報'))
     print(
-        "後端 / 職能 / 規模 / 代理 / 模型　次數　一次通過　通過　返工　平均秒數（含等待）"
+        t('後端 / 職能 / 規模 / 代理 / 模型\u3000次數\u3000一次通過\u3000通過\u3000返工\u3000平均秒數（含等待）')
     )
     for r in result["agents"]:
         first = "—" if r["first_pass"] is None else format(r["first_pass"], ".0%")
@@ -261,12 +262,12 @@ def main(argv, config):
         )
         if any(r["samples"].values()):
             print(
-                "  Token / 美元 / 評分",
+                t('  Token / 美元 / 評分'),
                 *(
                     r[f] if r[f] is not None else "—"
                     for f in ("tokens", "usd", "rating")
                 ),
-                "樣本",
+                t('樣本'),
                 r["samples"],
             )
     for d in result["decisions"]:
@@ -275,7 +276,8 @@ def main(argv, config):
                 d[f]
                 for f in ("backend", "role", "size", "decision", "source", "review")
             ),
-            f"通過 {d['passed']}/{d['tasks']}　返工或換人 {d['rework']}",
+            t('通過 {0}/{1}\u3000返工或換人 {2}', d['passed'], d['tasks'], d['rework']),
         )
     for tip in result["tips"]:
-        print("•", tip)
+        suffix = " 返工率達三成，請檢查需求與驗收紀錄。"
+        print("•", tip[:-len(suffix)] + t(suffix) if tip.endswith(suffix) else t(tip))

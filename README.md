@@ -6,6 +6,10 @@
 
 早期版本在 herdr-core 上用共用看板帶隊，那部分已進入封存過渡期，見文末「Herdr 看板（封存過渡期）」。
 
+## 語言
+
+CLI 與調度 hook 預設依系統語言顯示，可設定 `CONCLAVE_LANG=zh-TW` 或 `CONCLAVE_LANG=en` 指定語言。Orca 側欄預設跟隨瀏覽器語言，點選頂端的 **中文 / EN** 即可切換並記住選擇。
+
 ## 先試 CLI
 
 建議 macOS、Python 3.9 以上。使用 Python 標準庫，調度紀錄鎖需要 POSIX。以下指令在下載的目錄執行，不用啟動 Herdr 或登入代理。

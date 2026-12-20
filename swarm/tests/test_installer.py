@@ -20,7 +20,7 @@ class Installer(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
-        env = patch.dict(os.environ, HOME=str(self.home))
+        env = patch.dict(os.environ, CONCLAVE_LANG="zh-TW", HOME=str(self.home))
         env.start()
         self.addCleanup(env.stop)
         self.cli = self.home / ".local/bin/swarm"

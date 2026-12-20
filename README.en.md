@@ -6,6 +6,10 @@ A cross-vendor agent toolkit for Orca users: consolidates remaining quotas of Cl
 
 Early versions ran teams on herdr-core using shared boards; that part is being archived; see "Herdr board (archival transition)" at the end.
 
+## Language
+
+Set `CONCLAVE_LANG=en` or `CONCLAVE_LANG=zh-TW` to override the system language for the CLI and routing hook. The Orca sidebar defaults to the browser language. Use **中文 / EN** in the header to switch immediately and save your preference.
+
 ## Try the CLI
 
 Recommended: macOS, Python 3.9 or above. Uses the Python standard library; dispatch record locks require POSIX. Run the following commands in the download directory; no need to start Herdr or log into an agent.

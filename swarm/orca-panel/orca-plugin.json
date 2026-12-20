@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "conclave-route",
   "name": "Conclave",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Conclave 動態總覽與調度面板：本專案與跨專案即時代理動態、交接時間軸、四職能自動派工與三家額度儀表。",
   "engines": {
     "orca": ">=1.4.247"

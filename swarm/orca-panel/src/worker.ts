@@ -112,7 +112,7 @@ function execPromise(
           const detail =
             (typeof stderr === 'string' && stderr.trim()) ||
             err.message ||
-            `${path.basename(bin)} 執行失敗`
+            `worker.exec:${path.basename(bin)}`
           reject(new Error(detail))
           return
         }
@@ -129,7 +129,7 @@ export function runSwarmCli(args: string[], cwd: string, signal?: AbortSignal): 
 export function runUsageCli(args: string[], signal?: AbortSignal): Promise<string> {
   const usageBin = resolveUsageBin(resolveSwarmBin())
   if (!usageBin) {
-    return Promise.reject(new Error('找不到 swarm/usage 執行檔。'))
+    return Promise.reject(new Error('worker.usageMissing'))
   }
   return execPromise(usageBin, args, { timeout: 15_000, signal })
 }
@@ -140,7 +140,7 @@ export function runOrcaCli(args: string[], signal?: AbortSignal): Promise<string
 
 export function runAgentRouteCli(args: string[], signal?: AbortSignal): Promise<string> {
   const bin = resolveAgentRouteBin()
-  if (!bin) return Promise.reject(new Error('找不到 agent-route，請執行 swarm install --cli-only。'))
+  if (!bin) return Promise.reject(new Error('worker.routeMissing'))
   // history --verify asks Orca for its dispatch list, which may take up to 15 s.
   // Thirty days of records across every project can pass the default 512 KiB.
   return execPromise(bin, args, { timeout: 20_000, signal, maxBuffer: 16 * 1024 * 1024 })
@@ -186,7 +186,7 @@ async function resolveFocusedLocalWorkspace(
 ): Promise<WorkspaceResolution> {
   const ctx = await orca.host.call('workspace.readContext', {}, { signal })
   if (!ctx) {
-    return { id: null, path: null, name: null, branch: null, reason: '目前沒有聚焦的工作區。' }
+    return { id: null, path: null, name: null, branch: null, reason: 'worker.unfocused' }
   }
 
   const listed = await orca.host.call('workspace.list', {}, { signal })
@@ -208,7 +208,7 @@ async function resolveFocusedLocalWorkspace(
       path: null,
       name: ctx.displayName || null,
       branch: ctx.branch || null,
-      reason: '找不到目前工作區的本機路徑。',
+      reason: 'worker.noPath',
     }
   }
 
@@ -220,7 +220,7 @@ async function resolveFocusedLocalWorkspace(
       path: null,
       name: matched.project || matched.name,
       branch: matched.branch ?? ctx.branch ?? null,
-      reason: `目前工作區位於遠端主機（${matched.hostId}），僅支援本機工作區自動調度。`,
+      reason: `worker.remote:${matched.hostId}`,
     }
   }
 
@@ -230,7 +230,7 @@ async function resolveFocusedLocalWorkspace(
       path: null,
       name: matched.project || matched.name,
       branch: matched.branch ?? ctx.branch ?? null,
-      reason: `本機找不到工作區目錄：${matched.path}`,
+      reason: `worker.missingDir:${matched.path}`,
     }
   }
 
@@ -246,11 +246,11 @@ async function resolveFocusedLocalWorkspace(
 function parseUsageReport(raw: string): UsageReport {
   const parsed: unknown = JSON.parse(raw)
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('無效的 usage JSON')
+    throw new Error('worker.invalidUsage')
   }
   const obj = parsed as Record<string, unknown>
   if (!Array.isArray(obj.providers)) {
-    throw new Error('usage JSON 缺少 providers')
+    throw new Error('worker.providers')
   }
   return {
     at: typeof obj.at === 'number' ? obj.at : Math.floor(Date.now() / 1000),
@@ -394,7 +394,7 @@ export function parseRouteHistory(raw: string): RouteHistory | null {
       host,
       role: str(r.role) ?? 'code',
       size: str(r.size) ?? 'normal',
-      project: str(r.project) ?? '未知專案',
+      project: str(r.project) ?? 'worker.unknownProject',
       source: str(r.source) ?? 'hook',
       plan: Array.isArray(r.plan) ? r.plan.filter((x): x is string => typeof x === 'string') : [],
       done,
@@ -602,7 +602,7 @@ async function loadLiveAgents(
       const repoFromPath = c.worktreeId?.includes('::')
         ? path.basename(c.worktreeId.split('::').pop() || '')
         : ''
-      const repo = c.repo || repoFromPath || c.workspace || '未命名專案'
+      const repo = c.repo || repoFromPath || c.workspace || 'worker.unnamedProject'
       return {
         repo,
         workspace: c.workspace || '',
@@ -641,7 +641,7 @@ async function runMatrixRole(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     orca.log(`dashboard.load matrix[${role}] failed: ${message}`)
-    return { role, snapshot: null, error: message || '無法讀取調度建議。' }
+    return { role, snapshot: null, error: message || 'worker.recommend' }
   }
 }
 
@@ -652,7 +652,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         snapshot: null,
         workspacePath: null,
         workspaceName: null,
-        error: '無效的角色或規模參數。',
+        error: 'worker.invalidRole',
       }
     }
 
@@ -667,7 +667,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           snapshot: null,
           workspacePath: null,
           workspaceName: ws.name,
-          error: ws.reason ?? '無法取得本機工作區。',
+          error: ws.reason ?? 'worker.workspace',
         }
       }
 
@@ -693,7 +693,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         snapshot: null,
         workspacePath: wsPath,
         workspaceName: wsName,
-        error: message || '執行調度建議時發生錯誤。',
+        error: message || 'worker.runRoute',
       }
     }
   })
@@ -709,7 +709,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
         orca.log(`dashboard.load workspace failed: ${message}`)
-        ws = { id: null, path: null, name: null, branch: null, reason: message || '無法讀取工作區狀態。' }
+        ws = { id: null, path: null, name: null, branch: null, reason: message || 'worker.workspaceRead' }
       }
 
       const loadUsage = async (): Promise<{ usage: UsageReport | null; usageError: string | null }> => {
@@ -719,7 +719,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err)
           orca.log(`dashboard.load usage failed: ${message}`)
-          return { usage: null, usageError: message || '無法讀取額度資料。' }
+          return { usage: null, usageError: message || 'worker.usageRead' }
         }
       }
 
@@ -733,14 +733,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         try {
           const raw = await activeRouteRunner(['history', '--days', '30', '--verify'], signal)
           const value = parseRouteHistory(raw)
-          if (!value) return { routeHistory: null, routeHistoryError: '調度紀錄格式無法辨識，請更新 agent-route。' }
+          if (!value) return { routeHistory: null, routeHistoryError: 'worker.historyFormat' }
           // Only the newest request may fill the cache; an older one finishing late must not overwrite it.
           if (seq === routeHistorySeq) routeHistoryCache = { at: now, value }
           return { routeHistory: value }
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err)
           orca.log(`dashboard.load route history failed: ${message}`)
-          return { routeHistory: null, routeHistoryError: message || '無法讀取調度紀錄。' }
+          return { routeHistory: null, routeHistoryError: message || 'worker.historyRead' }
         }
       }
       const routeHistoryPromise = loadRouteHistory()
@@ -759,7 +759,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           otherAgents: liveRes.otherAgents,
           matrix: [],
           snapshot: null,
-          snapshotError: ws.reason ?? '無法取得本機工作區。',
+          snapshotError: ws.reason ?? 'worker.workspace',
           usage: u.usage,
           ...(u.usageError ? { usageError: u.usageError } : {}),
           handoffs: [],
@@ -851,7 +851,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         matrix.find((m) => m.snapshot !== null)?.snapshot ??
         null
       const snapshotError = !snapshot
-        ? matrix.find((m) => m.error)?.error || '無法讀取調度建議。'
+        ? matrix.find((m) => m.error)?.error || 'worker.recommend'
         : undefined
 
       return {

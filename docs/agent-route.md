@@ -2,6 +2,10 @@
 
 `swarm route` 只做分工建議與回報查核。它不建立 Run、不開代理、不發送提示、不切換帳號，也不修改 OmniRoute。沒有安裝全域 agent-route 也能使用。全域 `agent-route`（每輪 hook 使用）的原始碼在 `swarm/agent-route`，由 `swarm install` 建立 `~/.local/bin/agent-route` symlink；`swarm install --hooks` 會在 Claude Code、Codex、Gemini CLI 的設定加入每輪 hook，`swarm uninstall` 會一併移除連結與安裝器加入的 hook；手動加的 hook 要自行移除。以下指令在目標專案根目錄執行；未安裝 swarm 時改用本專案的 swarm/swarm 絕對路徑。
 
+## 語言
+
+CLI 與調度 hook 預設依系統語言顯示，可設定 `CONCLAVE_LANG=zh-TW` 或 `CONCLAVE_LANG=en` 指定語言。Orca 側欄預設跟隨瀏覽器語言，點選頂端的 **中文 / EN** 即可切換並記住選擇。
+
 ## 先預覽
 
 ```sh

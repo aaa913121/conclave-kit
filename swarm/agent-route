@@ -5,6 +5,10 @@ import subprocess
 import argparse, datetime as dt, errno, fcntl, json, os, re, secrets, shutil, stat, sys, tempfile, time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from i18n import t
+sys.path.pop(0)
+
 HOME = Path.home()
 STATE_ENV = os.environ.get("AGENT_ROUTE_STATE")
 # Records must outlive reboots: the panel and `stats` read up to 30 days back.
@@ -449,7 +453,7 @@ def inventory(force=False):
             write_json(path, cache)
         except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
             if force:
-                print("Orca 查詢失敗，僅使用未過期快取", file=sys.stderr)
+                print(t('Orca 查詢失敗，僅使用未過期快取'), file=sys.stderr)
     return (
         cache.get("ids", []) if 0 <= now - cache.get("at", 0) < 3600 else []
     ), cache.get("at", 0)
@@ -595,26 +599,27 @@ def display(force=False):
     print(
         "Orca",
         len(ids),
-        "個入口",
-        time.strftime("%m/%d %H:%M", time.localtime(at)) if at else "尚無快取",
-        "｜可候選不代表尚有額度",
+        t('個入口'),
+        time.strftime("%m/%d %H:%M", time.localtime(at)) if at else t('尚無快取'),
+        t('｜可候選不代表尚有額度'),
     )
     for name, p in rows.items():
+        state = p["state"]
         print(
             name,
-            p["state"],
+            t("冷卻至") + state.removeprefix("冷卻至") if state.startswith("冷卻至") else t(state),
             p.get("cost", "?"),
             p.get("model", ""),
             ",".join(p.get("roles", [])),
             p.get("note", ""),
         )
-    print("登記檔", CONFIG)
+    print(t('登記檔'), CONFIG)
 
 
 def public_hint(d):
     names = d.get("candidates", [])
     return (
-        ("｜僅公開低風險可用 " + " → ".join(n + "@" + d["models"][n] for n in names))
+        (t('｜僅公開低風險可用 ') + " → ".join(n + "@" + d["models"][n] for n in names))
         if names
         else ""
     )
@@ -654,10 +659,10 @@ def failure(args, ap):
         and not path.with_suffix("." + n + ".fail").exists()
     ]
     print(
-        "僅建議，請先確認前一工作已停止。下一順位",
+        t('僅建議，請先確認前一工作已停止。下一順位'),
         nexts[0] + "@" + task["models"][nexts[0]]
         if nexts
-        else "原助手自驗，不自動切到計費模型",
+        else t('原助手自驗，不自動切到計費模型'),
     )
 
 
@@ -780,15 +785,13 @@ def summary(d):
         values = []
         for key, pct, reset in info["windows"]:
             label = {
-                "primary": "短",
-                "secondary": "長",
-                "five_hour": "5h",
-                "seven_day": "週",
+                "primary": "短{0}%",
+                "secondary": "長{0}%",
+                "five_hour": "5h{0}%",
+                "seven_day": "週{0}%",
             }[key]
             values.append(
-                label
-                + str(pct)
-                + "%"
+                t(label, pct)
                 + (
                     "↻" + time.strftime("%m/%d-%H:%M", time.localtime(reset))
                     if reset
@@ -798,10 +801,10 @@ def summary(d):
         parts.append(
             name
             + " "
-            + ("/".join(values) or "未知")
-            + (" (CLI未定位)" if not info["available"] else "")
+            + ("/".join(values) or t('未知'))
+            + (t(' (CLI未定位)') if not info["available"] else "")
         )
-    return "剩餘估計 " + "｜".join(parts)
+    return t('剩餘估計 ') + t('｜').join(parts)
 
 
 def classify(prompt):
@@ -858,7 +861,7 @@ def plan(host, role, size, source, cwd, public=False, session=None):
 
 
 def line(d):
-    return "{} {} {} {} {} {}/{} 建議 {}".format(
+    return t('{} {} {} {} {} {}/{} 建議 {}').format(
         time.strftime("%m/%d %H:%M:%S", time.localtime(d["ts"])),
         d["id"],
         d["project"],
@@ -866,7 +869,7 @@ def line(d):
         d["host"],
         d["role"],
         d["size"],
-        " → ".join(d["plan"]) or "暫停新增派工",
+        " → ".join(d["plan"]) or t('暫停新增派工'),
     ) + public_hint(d)
 
 
@@ -878,18 +881,18 @@ def hook(host):
     role, size = classify(p)
     d = plan(host, role, size, "hook", req.get("cwd") or os.getcwd(), session=session_of(req))
     text = (
-        "調度 "
+        t('調度 ')
         + d["id"]
         + " "
         + role
         + "/"
         + size
-        + " 建議 "
-        + (",".join(d["plan"]) or "暫停新增派工")
+        + t(' 建議 ')
+        + (",".join(d["plan"]) or t('暫停新增派工'))
         + public_hint(d)
-        + "。"
+        + t('。')
         + summary(d)
-        + "。僅為建議。工程任務依全域調度規範結案，非工程問答略過。"
+        + t('。僅為建議。工程任務依全域調度規範結案，非工程問答略過。')
     )
     out = {"additionalContext": text}
     if host != "gemini":
@@ -926,22 +929,22 @@ def show(path):
     print(line(d))
     for f in path.parent.glob(path.stem + ".*.fail"):
         r = read_json(f, {})
-        print("  已回報失敗", r.get("agent"), r.get("reason"), r.get("dispatch"))
+        print(t('  已回報失敗'), r.get("agent"), r.get("reason"), r.get("dispatch"))
     done = path.with_suffix(".done")
     if done.exists():
         r = json.loads(done.read_text())
         print(
-            "  回報執行",
+            t('  回報執行'),
             r["actual"],
-            "驗收",
+            t('驗收'),
             r["qa"],
-            "複核",
+            t('複核'),
             r["review"],
             "Orca Dispatch ID",
-            r["dispatch"] or "無",
+            r["dispatch"] or t('無'),
         )
     else:
-        print("  無結案回報，不能認定已派工或驗收")
+        print(t('  無結案回報，不能認定已派工或驗收'))
     return d
 
 
@@ -987,7 +990,7 @@ def main():
         return
     if args.cmd == "stats":
         print(
-            "近 30 天自報｜代理、模型、工作、件數、通過率、返工率、平均經過秒數（含等待）"
+            t('近 30 天自報｜代理、模型、工作、件數、通過率、返工率、平均經過秒數（含等待）')
         )
         for (agent, model, role), (a, b, c, s) in history().items():
             print(
@@ -1053,7 +1056,7 @@ def main():
             for f in path.parent.glob(path.stem + ".*.fail")
         )
         if not ids:
-            print("本筆未回報 Orca 派工")
+            print(t('本筆未回報 Orca 派工'))
             return
         cli = os.getenv("ORCA_CLI_COMMAND") or (
             "orca-dev" if os.getenv("ORCA_DEV_REPO_ROOT") else "orca"
@@ -1075,7 +1078,7 @@ def main():
         )
         response = json.loads(result.stdout)
         if not response.get("ok"):
-            sys.exit("Orca 查詢失敗，請在本機終端機核對")
+            sys.exit(t('Orca 查詢失敗，請在本機終端機核對'))
         rows = {w["dispatchId"]: w for w in response["result"]["workers"]}
         for key in ids:
             w = rows.get(key)
@@ -1089,7 +1092,7 @@ def main():
                     w.get("taskId"),
                 )
             else:
-                print(key, "最近 100 筆查無此 ID，尚未核實")
+                print(key, t('最近 100 筆查無此 ID，尚未核實'))
         return
     if args.cmd == "show":
         print(summary(show(path_for(args.id))))
@@ -1099,11 +1102,11 @@ def main():
     print(
         "Orca",
         len(ids),
-        "個入口｜公開低風險候選",
-        ",".join(n for n, p in rows.items() if p["state"] == "可候選") or "無",
-        "｜詳見 agent-route pool",
+        t('個入口｜公開低風險候選'),
+        ",".join(n for n, p in rows.items() if p["state"] == "可候選") or t('無'),
+        t('｜詳見 agent-route pool'),
     )
-    print("最近 8 筆（hook 表示已觸發，manual 表示手動，建議不代表已執行）")
+    print(t('最近 8 筆（hook 表示已觸發，manual 表示手動，建議不代表已執行）'))
     for path in sorted(
         ROOT.glob("????????????.json"), key=lambda p: p.stat().st_mtime, reverse=True
     )[:8]:
