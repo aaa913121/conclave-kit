@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Optional UserPromptSubmit/BeforeAgent hook: once a session's cumulative tokens or age
 cross a threshold, tell the agent to wrap up and suggest a fresh session.
-Usage: session-budget [codex|claude|gemini] (default codex). Reads the local session log only.
+Usage: session-budget [codex|claude|gemini|agy] (default codex). Reads the local session log only.
 Never launches an agent, never calls a model, silent on any error.
 Install with `swarm install --budget`."""
 
@@ -19,11 +19,11 @@ HOUR_STEPS = [float(x) for x in os.environ.get("SESSION_BUDGET_HOURS", "3,6").sp
 STATE = Path(os.environ.get("SESSION_BUDGET_STATE") or HOME / ".local/state/conclave-kit/session-budget.json")
 CODEX_HOME = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
 # Transcript paths come from the hook payload, so only read inside these folders.
-ROOTS = (CODEX_HOME / "sessions", HOME / ".claude/projects", HOME / ".gemini/tmp")
+ROOTS = (CODEX_HOME / "sessions", HOME / ".claude/projects", HOME / ".gemini/tmp", HOME / ".gemini/antigravity-cli")
 
 
 def find_log(data, host):
-    p = data.get("transcript_path")
+    p = data.get("transcriptPath") if host == "agy" else data.get("transcript_path")
     if isinstance(p, str) and os.path.isfile(p):
         real = Path(p).resolve()
         if any(real.is_relative_to(r.resolve()) for r in ROOTS if r.exists()):
@@ -60,7 +60,7 @@ def scan(path, host):
     for o in records(path):
         if not isinstance(o, dict):
             continue
-        start = start or o.get("timestamp") or o.get("startTime")
+        start = start or o.get("timestamp") or o.get("startTime") or o.get("created_at")
         p = o.get("payload") if isinstance(o.get("payload"), dict) else {}
         if host == "codex":
             info = p.get("info") if p.get("type") == "token_count" else None
@@ -73,6 +73,8 @@ def scan(path, host):
                 calls[m.get("id") or o.get("uuid")] = sum(
                     u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
                                             "cache_read_input_tokens", "output_tokens"))
+        elif host == "agy" and "input_tokens" in o:  # one record per model step
+            calls[o.get("step_index")] = sum(int(o.get(k) or 0) for k in ("input_tokens", "cache_read_tokens", "output_tokens"))
         elif host == "gemini" and o.get("type") == "gemini" and isinstance(o.get("tokens"), dict):
             calls[o.get("id")] = o["tokens"].get("total") or 0
     tokens = tokens or sum(calls.values())
@@ -84,9 +86,10 @@ def scan(path, host):
 
 def main():
     host = sys.argv[1] if len(sys.argv) > 1 else "codex"
-    if host not in ("codex", "claude", "gemini"):
+    if host not in ("codex", "claude", "gemini", "agy"):
         return
-    path = find_log(json.load(sys.stdin), host)
+    data = json.load(sys.stdin)
+    path = find_log(data, host)
     if not path:
         return
     tokens, age = scan(path, host)
@@ -97,7 +100,9 @@ def main():
         state = json.loads(STATE.read_text())
     except Exception:
         state = {}
-    key = f"{host}:{os.path.basename(path)}"
+    # agy names every transcript alike, so its conversation id has to tell sessions apart.
+    name = str(data.get("conversationId") or "") if host == "agy" else ""
+    key = f"{host}:{name or os.path.basename(path)}"
     if state.get(key, 0) >= stage:
         return  # this stage was already announced
     state[key] = stage
@@ -108,6 +113,9 @@ def main():
         '請在目前這一步完成並驗證後，更新專案進度檔並用 swarm checkpoint 存檔，'
         '再建議使用者開新 session 續作；不要為此中斷進行到一半的修改。',
         round(tokens / 1e6), f"{age:.1f}")
+    if host == "agy":  # Antigravity CLI injects steps from PreInvocation instead of additionalContext
+        print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False))
+        return
     out = {"additionalContext": msg}
     if host != "gemini":
         out["hookEventName"] = "UserPromptSubmit"

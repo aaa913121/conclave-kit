@@ -124,7 +124,22 @@ class Installer(unittest.TestCase):
         self.assertEqual(len(left), 2)
         self.assertTrue(left[1]["hooks"][0]["command"].endswith("agent-route hook codex"))
         self.call("install", "--budget")
+        agy = self.home / ".gemini/config/hooks.json"
+        agy.parent.mkdir(parents=True)
+        other = {"orca-status": {"PreInvocation": [{"type": "command", "command": "x"}]}}
+        agy.write_text(json.dumps(other))
+        self.call("install", "--budget")
+        doc = json.loads(agy.read_text())
+        self.assertEqual(doc["orca-status"], other["orca-status"])  # other tools' hooks stay untouched
+        pre = doc["conclave-session-budget"]["PreInvocation"][0]
+        self.assertTrue(pre["command"].endswith("/swarm/session-budget agy"))
+        self.assertIn(".gemini/config/hooks.json budget enabled managed", self.call("install", "--status"))
+        self.assertIn("無需變更", self.call("install", "--budget"))
+        self.call("uninstall", "--budget")
+        self.assertEqual(json.loads(agy.read_text()), other)
+        self.call("install", "--budget")
         self.call("uninstall")  # plain uninstall removes both
+        self.assertEqual(json.loads(agy.read_text()), other)
         self.assertEqual(json.loads(codex.read_text())["hooks"]["UserPromptSubmit"], [mine])
         self.assertEqual(json.loads(claude.read_text())["hooks"]["UserPromptSubmit"], [mine])
 

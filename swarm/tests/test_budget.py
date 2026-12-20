@@ -79,6 +79,23 @@ class Budget(unittest.TestCase):
         outside.write_text(chat.read_text())
         self.assertEqual(self.run_hook({"transcript_path": str(outside)}, "gemini", SESSION_BUDGET_MTOKENS="1"), "")
 
+    def test_agy_steps(self):
+        log = self.dir / ".gemini/antigravity-cli/brain/c/.system_generated/logs/transcript.jsonl"
+        log.parent.mkdir(parents=True)
+        step = {"created_at": "2026-01-01T00:00:00Z", "input_tokens": 1_000_000, "cache_read_tokens": 4_000_000,
+                "output_tokens": 1_000_000}
+        rows = [{"step_index": 1, **step}, {"step_index": 1, **step}, {"step_index": 2, **step},
+                {"step_index": 3, "type": "USER_INPUT", "created_at": "2026-01-01T00:00:00Z"}]
+        log.write_text("\n".join(json.dumps(r) for r in rows))
+        out = json.loads(self.run_hook({"transcriptPath": str(log)}, "agy", SESSION_BUDGET_MTOKENS="10"))
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("約 12M", msg)  # two distinct steps, repeated record counted once
+        two = {"transcriptPath": str(log), "conversationId": "one"}
+        self.assertIn("injectSteps", self.run_hook(two, "agy", SESSION_BUDGET_MTOKENS="10"))
+        self.assertEqual(self.run_hook(two, "agy", SESSION_BUDGET_MTOKENS="10"), "")
+        two["conversationId"] = "two"  # same file name, other conversation: its own stage
+        self.assertIn("injectSteps", self.run_hook(two, "agy", SESSION_BUDGET_MTOKENS="10"))
+
 
 if __name__ == "__main__":
     unittest.main()

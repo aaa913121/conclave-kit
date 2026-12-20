@@ -31,6 +31,9 @@ HOOKS = (
 )
 # Optional per-turn session-budget reminder, same hosts and events as HOOKS.
 BUDGET_HOOKS = HOOKS
+# Antigravity CLI (agy) keeps hooks in a different file shape: one named object per tool, and it has no
+# per-prompt event, so the reminder rides PreInvocation. The stage state makes it speak once per stage.
+AGY_HOOKS = (".gemini/config/hooks.json", "conclave-session-budget")
 
 
 def hook_command(home, host):
@@ -153,6 +156,10 @@ def apply(home, a, statefile):
             _, doc = load_settings(path)
             print(name, "hook", "enabled" if has_hook(doc, event, host) else "off",
                   "managed" if name in state.get("hooks", {}) else "")
+        name, key = AGY_HOOKS
+        if (home / name).parent.is_dir():
+            print(name, "budget", "enabled" if key in load_settings(home / name)[1] else "off",
+                  "managed" if name in state.get("budget", {}) else "")
         for name, event, host, _ in BUDGET_HOOKS:
             path = home / name
             if path.parent.is_dir():
@@ -252,6 +259,23 @@ def apply(home, a, statefile):
     for name in docs:
         if name in touched:
             changes.append(("hooks", home / name, docs[name][0], dump_settings(docs[name][1])))
+    if a.budget or (not install and not a.advanced and not a.hooks):
+        name, key = AGY_HOOKS
+        path = home / name
+        cmd = budget_command("agy")
+        entry = {"PreInvocation": [{"type": "command", "command": cmd, "timeout": 5}]}
+        if (install and path.parent.is_dir()) or (not install and name in budget):
+            original, doc = load_settings(path)
+            if install:
+                if key not in doc:
+                    doc[key] = entry
+                    budget[name] = cmd
+                    changes.append(("hooks", path, original, dump_settings(doc)))
+            else:
+                budget.pop(name)
+                if doc.get(key) == entry:  # leave it alone if edited by hand
+                    del doc[key]
+                    changes.append(("hooks", path, original, dump_settings(doc)))
     if not hooks:
         state.pop("hooks")
     if not budget:
@@ -320,7 +344,7 @@ def main(argv):
     group.add_argument(
         "--budget",
         action="store_true",
-        help=t('安裝時另加 session 用量提醒 hook（Claude Code、Codex、Gemini CLI）；解除時只移除該 hook'),
+        help=t('安裝時另加 session 用量提醒 hook（Claude Code、Codex、Gemini CLI、Antigravity CLI）；解除時只移除該 hook'),
     )
     if argv[0] == "install":
         group.add_argument("--cli-only", action="store_true", help=t('僅建立 CLI 連結'))
