@@ -143,6 +143,21 @@ class Installer(unittest.TestCase):
         self.assertEqual(json.loads(codex.read_text())["hooks"]["UserPromptSubmit"], [mine])
         self.assertEqual(json.loads(claude.read_text())["hooks"]["UserPromptSubmit"], [mine])
 
+    def test_budget_skips_gemini_without_cli(self):
+        import json
+        gemini = self.home / ".gemini/settings.json"
+        gemini.parent.mkdir(parents=True)
+        gemini.write_text("{}")
+        with patch.object(ins.shutil, "which", return_value=None):
+            self.call("install", "--budget")
+        self.assertEqual(json.loads(gemini.read_text()), {})
+        with patch.object(ins.shutil, "which", return_value="/usr/bin/gemini"):
+            self.call("install", "--budget")
+        self.assertEqual(len(json.loads(gemini.read_text())["hooks"]["BeforeAgent"]), 1)
+        with patch.object(ins.shutil, "which", return_value=None):
+            self.call("uninstall", "--budget")  # removal never depends on the CLI being present
+        self.assertNotIn("BeforeAgent", json.loads(gemini.read_text()).get("hooks", {}))
+
     def test_bad_settings_untouched(self):
         bad = self.home / ".claude/settings.json"
         bad.parent.mkdir(parents=True)

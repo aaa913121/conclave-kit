@@ -29,7 +29,8 @@ HOOKS = (
     (".codex/hooks.json", "UserPromptSubmit", "codex", 5),
     (".gemini/settings.json", "BeforeAgent", "gemini", 5000),
 )
-# Optional per-turn session-budget reminder, same hosts and events as HOOKS.
+# Optional per-turn session-budget reminder, same hosts and events as HOOKS. Gemini CLI is skipped on
+# install unless a `gemini` command is found: Google moved most accounts to Antigravity CLI (agy).
 BUDGET_HOOKS = HOOKS
 # Antigravity CLI (agy) keeps hooks in a different file shape: one named object per tool, and it has no
 # per-prompt event, so the reminder rides PreInvocation. The stage state makes it speak once per stage.
@@ -227,7 +228,8 @@ def apply(home, a, statefile):
     if a.hooks or (not install and not a.advanced and not a.budget):
         plan += [(hooks, spec, hook_command(home, spec[2]), f"agent-route hook {spec[2]}") for spec in HOOKS]
     if a.budget or (not install and not a.advanced and not a.hooks):
-        plan += [(budget, spec, budget_command(spec[2]), budget_needle(spec[2])) for spec in BUDGET_HOOKS]
+        plan += [(budget, spec, budget_command(spec[2]), budget_needle(spec[2]))
+                 for spec in BUDGET_HOOKS if not install or spec[2] != "gemini" or shutil.which("gemini")]
     docs, touched = {}, set()
     for store, (name, event, host, timeout), cmd, needle in plan:
         path = home / name
