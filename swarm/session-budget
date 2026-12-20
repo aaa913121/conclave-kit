@@ -1,0 +1,85 @@
+#!/usr/bin/python3
+"""Optional Codex UserPromptSubmit hook: once a session's cumulative tokens or age
+cross a threshold, tell the agent to wrap up and suggest a fresh session.
+Reads the local session log only. Never launches an agent, never calls a model,
+silent on any error. Install with `swarm install --budget`."""
+
+import glob, json, os, sys, time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from i18n import t
+sys.path.pop(0)
+
+TOKEN_STEPS = [float(x) * 1_000_000 for x in os.environ.get("SESSION_BUDGET_MTOKENS", "30,60,100").split(",")]
+HOUR_STEPS = [float(x) for x in os.environ.get("SESSION_BUDGET_HOURS", "3,6").split(",")]
+STATE = Path(os.environ.get("SESSION_BUDGET_STATE") or Path.home() / ".local/state/conclave-kit/session-budget.json")
+SESSIONS = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+
+
+def find_log(data):
+    p = data.get("transcript_path")
+    if p and os.path.exists(p):
+        return p
+    sid = str(data.get("session_id") or "")
+    if sid and all(c.isalnum() or c in "-_" for c in sid):
+        hits = glob.glob(str(SESSIONS / "**" / f"*{sid}*.jsonl"), recursive=True)
+        if hits:
+            return max(hits, key=os.path.getmtime)
+    return None
+
+
+def scan(path):
+    tokens, start = 0, None
+    with open(path, errors="ignore") as f:
+        for line in f:
+            if start is None:
+                try:
+                    start = json.loads(line).get("timestamp")
+                except Exception:
+                    pass
+            if '"token_count"' in line:
+                try:
+                    info = json.loads(line).get("payload", {}).get("info")
+                    if info:
+                        tokens = info["total_token_usage"]["total_tokens"]
+                except Exception:
+                    pass
+    age = 0.0
+    if start:
+        age = (time.time() - datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp()) / 3600
+    return tokens, age
+
+
+def main():
+    path = find_log(json.load(sys.stdin))
+    if not path:
+        return
+    tokens, age = scan(path)
+    stage = sum(tokens >= s for s in TOKEN_STEPS) + sum(age >= h for h in HOUR_STEPS)
+    if not stage:
+        return
+    try:
+        state = json.loads(STATE.read_text())
+    except Exception:
+        state = {}
+    key = os.path.basename(path)
+    if state.get(key, 0) >= stage:
+        return  # this stage was already announced
+    state[key] = stage
+    STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(dict(list(state.items())[-200:])))
+    msg = t(
+        '[session-budget] 本對話已累計約 {0}M token、{1} 小時。每輪都會重讀整段上下文，額度消耗會持續放大。'
+        '請在目前這一步完成並驗證後，更新專案進度檔並用 swarm checkpoint 存檔，'
+        '再建議使用者開新 session 續作；不要為此中斷進行到一半的修改。',
+        round(tokens / 1e6), f"{age:.1f}")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": msg}},
+                     ensure_ascii=False))
+
+
+try:
+    main()
+except Exception:
+    pass

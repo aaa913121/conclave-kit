@@ -32,6 +32,7 @@ swarm resume demo-123 --agent codex --dry-run
 | `./setup install` | 預設安裝 CLI 與 Skill。在支援的對話明確呼叫 `$swarm` |
 | `./setup install --global` | 另在 Codex、Claude Code 與 Gemini 的使用者規則加入自然語言交接偏好 |
 | `./setup install --hooks` | 另加每輪調度 hook，側欄的「誰在做事」與「Token 消耗」才有資料 |
+| `./setup install --budget` | 選用：另加 Codex 的 session 用量提醒 hook（見下） |
 
 CLI 連結位於 `~/.local/bin/swarm`。若 shell 找不到指令，將 `export PATH="$HOME/.local/bin:$PATH"` 加入 shell 設定。Skill 連結位於 `~/.agents/skills/swarm` 和 `~/.claude/skills/swarm`。安裝後開新對話，技能顯示方式依宿主而異。
 
@@ -46,6 +47,7 @@ swarm uninstall                  # 移除安裝器建立的連結、規則與 ho
 
 全域模式在 `~/.codex/AGENTS.md`、`~/.claude/CLAUDE.md` 和 `~/.gemini/GEMINI.md` 加入標記區塊。遇到「交給 agy 繼續」這類明確的換手請求時，讀取規則的代理會被指示優先使用 Conclave。這是提示規則，無法保證所有宿主都優先觸發。詢問額度、討論功能或要求審查不觸發。交接支援一般終端、tmux、Herdr 與 Orca，需要已核准的模型。詳見[交接流程](docs/insights.md)。
 
+`--budget` 是選用功能，目前只支援 Codex：在 `~/.codex/hooks.json` 的 UserPromptSubmit 最後加入 `swarm/session-budget`。它只讀本機 session 紀錄，累計 token 達 3,000 萬、6,000 萬、1 億，或對話超過 3、6 小時時，各提醒一次代理收尾（更新進度檔、`swarm checkpoint`）並建議你開新 session；不會自動開代理或接手。門檻可用環境變數 `SESSION_BUDGET_MTOKENS`（預設 `30,60,100`）與 `SESSION_BUDGET_HOURS`（預設 `3,6`）調整。它不建立 CLI 連結，直接使用倉庫內的腳本，所以需要保留這份倉庫。`./setup uninstall --budget` 只移除這一筆，不動其他 hook。Codex 第一次執行新 hook 時要在 `/hooks` 核准。
 `--hooks` 在已存在設定資料夾的宿主加入每輪呼叫 `agent-route hook` 的設定：Claude Code 的 `~/.claude/settings.json`（UserPromptSubmit）、Codex 的 `~/.codex/hooks.json`（UserPromptSubmit）、Gemini CLI 的 `~/.gemini/settings.json`（BeforeAgent）。新項目加在最後，既有 hook 不動；已有 agent-route hook 的宿主略過。修改前會備份原檔，解除時只移除安裝器加入的那一筆。Codex 第一次執行新 hook 時會要求你信任它。hook 只記錄調度建議，不會啟動任何代理。
 
 所有安裝與解除指令都接受 `--dry-run`。重複安裝只補缺項。既有同目標連結不會被接管，同名衝突或規則區塊遭編輯時會停止。安裝紀錄與變更前的規則備份放在 `~/.config/conclave-kit/installer/`，請妥善保管。解除時保留備份、任務、交接與其他設定。也可以用 `./setup uninstall`。

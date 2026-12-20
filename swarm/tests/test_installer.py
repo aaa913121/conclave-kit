@@ -95,6 +95,31 @@ class Installer(unittest.TestCase):
         self.assertEqual(json.loads(claude.read_text())["hooks"]["UserPromptSubmit"], [mine])
         self.assertEqual(len(json.loads(gemini.read_text())["hooks"]["BeforeAgent"]), 1)
 
+    def test_budget(self):
+        import json
+        codex = self.home / ".codex/hooks.json"
+        codex.parent.mkdir(parents=True)
+        mine = {"hooks": [{"type": "command", "command": "other-tool"}]}
+        codex.write_text(json.dumps({"hooks": {"UserPromptSubmit": [mine]}}))
+        self.call("install", "--budget", "--dry-run")
+        self.assertEqual(len(json.loads(codex.read_text())["hooks"]["UserPromptSubmit"]), 1)
+        self.call("install", "--budget")
+        entries = json.loads(codex.read_text())["hooks"]["UserPromptSubmit"]
+        self.assertEqual(entries[0], mine)  # appended last, earlier approvals keep their position
+        self.assertTrue(entries[1]["hooks"][0]["command"].endswith("/swarm/session-budget"))
+        self.assertFalse(self.cli.exists())  # --budget touches no links or rules
+        self.assertIn(".codex/hooks.json budget enabled managed", self.call("install", "--status"))
+        self.assertIn("無需變更", self.call("install", "--budget"))
+        self.call("install", "--hooks")  # routing hook shares the file; both coexist
+        self.assertEqual(len(json.loads(codex.read_text())["hooks"]["UserPromptSubmit"]), 3)
+        self.call("uninstall", "--budget")
+        left = json.loads(codex.read_text())["hooks"]["UserPromptSubmit"]
+        self.assertEqual(len(left), 2)
+        self.assertTrue(left[1]["hooks"][0]["command"].endswith("agent-route hook codex"))
+        self.call("install", "--budget")
+        self.call("uninstall")  # plain uninstall removes both
+        self.assertEqual(json.loads(codex.read_text())["hooks"]["UserPromptSubmit"], [mine])
+
     def test_bad_settings_untouched(self):
         bad = self.home / ".claude/settings.json"
         bad.parent.mkdir(parents=True)

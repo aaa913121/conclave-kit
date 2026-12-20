@@ -29,6 +29,8 @@ HOOKS = (
     (".codex/hooks.json", "UserPromptSubmit", "codex", 5),
     (".gemini/settings.json", "BeforeAgent", "gemini", 5000),
 )
+# Optional per-turn session-budget reminder (Codex only: it reads Codex session logs).
+BUDGET_HOOKS = ((".codex/hooks.json", "UserPromptSubmit", "codex", 5),)
 
 
 def hook_command(home, host):
@@ -41,9 +43,16 @@ def hook_entries(doc, event):
     return entries if isinstance(entries, list) else []
 
 
+def budget_command():
+    return str(ROOT / "swarm/session-budget")
+
+
 def has_hook(doc, event, host):
     """Any existing agent-route hook for this host counts, wherever the binary lives."""
-    needle = f"agent-route hook {host}"
+    return has_command(doc, event, f"agent-route hook {host}")
+
+
+def has_command(doc, event, needle):
     for entry in hook_entries(doc, event):
         for h in (entry or {}).get("hooks") or [] if isinstance(entry, dict) else []:
             if isinstance(h, dict) and isinstance(h.get("command"), str) and h["command"].endswith(needle):
@@ -139,12 +148,18 @@ def apply(home, a, statefile):
             _, doc = load_settings(path)
             print(name, "hook", "enabled" if has_hook(doc, event, host) else "off",
                   "managed" if name in state.get("hooks", {}) else "")
+        for name, event, host, _ in BUDGET_HOOKS:
+            path = home / name
+            if path.parent.is_dir():
+                _, doc = load_settings(path)
+                print(name, "budget", "enabled" if has_command(doc, event, "swarm/session-budget") else "off",
+                      "managed" if name in state.get("budget", {}) else "")
         print("PATH", shutil.which("swarm") or t('未找到 swarm'))
         return
     for name, target in links().items():
-        if (not install and (a.advanced or a.hooks or name not in owned)) or (
+        if (not install and (a.advanced or a.hooks or a.budget or name not in owned)) or (
             a.cli_only and not name.startswith(".local/bin/")
-        ):
+        ) or (install and a.budget):
             continue
         path = home / name
         status = link_state(path, target)
@@ -161,7 +176,7 @@ def apply(home, a, statefile):
             if status == "ok":
                 changes.append(("unlink", path, target, None))
             owned.remove(name)
-    if a.advanced or (not install and not a.hooks):
+    if a.advanced or (not install and not a.hooks and not a.budget):
         for name in RULES:
             if not install and name not in rules:
                 continue
@@ -195,36 +210,48 @@ def apply(home, a, statefile):
                 continue
             changes.append(("rules", path, original, updated))
     hooks = state.setdefault("hooks", {})
-    if a.hooks or (not install and not a.advanced):
-        for name, event, host, timeout in HOOKS:
-            path = home / name
-            if install and not path.parent.is_dir():
+    budget = state.setdefault("budget", {})
+    plan = []
+    if a.hooks or (not install and not a.advanced and not a.budget):
+        plan += [(hooks, spec, hook_command(home, spec[2]), f"agent-route hook {spec[2]}") for spec in HOOKS]
+    if a.budget or (not install and not a.advanced and not a.hooks):
+        plan += [(budget, spec, budget_command(), "swarm/session-budget") for spec in BUDGET_HOOKS]
+    docs, touched = {}, set()
+    for store, (name, event, host, timeout), cmd, needle in plan:
+        path = home / name
+        if install and not path.parent.is_dir():
+            continue
+        if not install and name not in store:
+            continue
+        if name not in docs:
+            docs[name] = load_settings(path)
+        original, doc = docs[name]
+        if install:
+            if has_command(doc, event, needle):
                 continue
-            if not install and name not in hooks:
-                continue
-            original, doc = load_settings(path)
-            if install:
-                if has_hook(doc, event, host):
-                    continue
-                cmd = hook_command(home, host)
-                # Append last: Codex trusts hooks by position, so earlier entries keep their approval.
-                doc.setdefault("hooks", {}).setdefault(event, []).append(
-                    {"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]})
-                hooks[name] = cmd
-            else:
-                cmd = hooks.pop(name)
-                entries = hook_entries(doc, event)
-                keep = [e for e in entries if not (isinstance(e, dict) and e.get("hooks") ==
-                        [{"type": "command", "command": cmd, "timeout": timeout}])]
-                if len(keep) == len(entries):
-                    continue  # already removed by hand
-                doc["hooks"][event] = keep
-                if not keep:
-                    del doc["hooks"][event]
-            changes.append(("hooks", path, original, dump_settings(doc)))
+            # Append last: Codex trusts hooks by position, so earlier entries keep their approval.
+            doc.setdefault("hooks", {}).setdefault(event, []).append(
+                {"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]})
+            store[name] = cmd
+        else:
+            cmd = store.pop(name)
+            entries = hook_entries(doc, event)
+            keep = [e for e in entries if not (isinstance(e, dict) and e.get("hooks") ==
+                    [{"type": "command", "command": cmd, "timeout": timeout}])]
+            if len(keep) == len(entries):
+                continue  # already removed by hand
+            doc["hooks"][event] = keep
+            if not keep:
+                del doc["hooks"][event]
+        touched.add(name)
+    for name in docs:
+        if name in touched:
+            changes.append(("hooks", home / name, docs[name][0], dump_settings(docs[name][1])))
     if not hooks:
         state.pop("hooks")
-    new = json.dumps(state, sort_keys=True).encode() if owned or rules or hooks else None
+    if not budget:
+        state.pop("budget")
+    new = json.dumps(state, sort_keys=True).encode() if owned or rules or hooks or budget else None
     if raw != new:
         changes.append(("state", statefile, raw, new))
     if not changes:
@@ -272,7 +299,7 @@ def apply(home, a, statefile):
 
 def main(argv):
     p = argparse.ArgumentParser(prog="swarm " + argv[0])
-    p.set_defaults(action=argv[0], cli_only=False, status=False, hooks=False)
+    p.set_defaults(action=argv[0], cli_only=False, status=False, hooks=False, budget=False)
     group = p.add_mutually_exclusive_group()
     group.add_argument(
         "--global",
@@ -284,6 +311,11 @@ def main(argv):
         "--hooks",
         action="store_true",
         help=t('安裝時另加每輪調度 hook（Claude Code、Codex、Gemini CLI）；解除時只移除 hook'),
+    )
+    group.add_argument(
+        "--budget",
+        action="store_true",
+        help=t('安裝時另加 session 用量提醒 hook（僅 Codex）；解除時只移除該 hook'),
     )
     if argv[0] == "install":
         group.add_argument("--cli-only", action="store_true", help=t('僅建立 CLI 連結'))
