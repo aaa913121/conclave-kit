@@ -1,6 +1,12 @@
 // Source text is the key for UI and CLI messages. Worker codes keep errors
 // translatable even when the user switches languages after a request.
 const messages = {
+  "建議收尾換新 session": "Wrap up and start a new session",
+  "用量正常": "Usage OK",
+  "再 {0}M token": "{0}M tokens to next step",
+  "再 {0} 小時": "{0} h to next step",
+  "約 {0}M token · {1} 小時（估計）": "About {0}M tokens · {1} h (estimate)",
+  "依工作資料夾配對最近的對話紀錄，為估計值": "Matched to the newest transcript for this working folder, so it is an estimate",
   "{0} token": "{0} tokens",
   "未知": "Unknown",
   "停派": "Paused",

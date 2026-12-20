@@ -127,6 +127,15 @@ export type InsightsReport = {
   tips: string[]
 }
 
+/** One agent's current session size against the wrap-up thresholds (an estimate matched by working folder). */
+export type SessionBudget = {
+  tokens: number | null
+  hours: number | null
+  stage: number
+  tokenSteps: number[]
+  hourSteps: number[]
+}
+
 export type LiveAgentState = 'working' | 'blocked' | 'waiting' | 'done'
 export type LiveAgentKind = 'chat' | 'terminal'
 
@@ -253,6 +262,8 @@ export type DashboardResult = {
   insights: InsightsReport | null
   routeHistory: RouteHistory | null
   routeHistoryError?: string
+  /** Keyed by agent name ("codex", "claude"); empty when no log could be matched. */
+  sessionBudgets?: Record<string, SessionBudget>
   fetchedAt: number
 }
 

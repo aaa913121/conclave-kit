@@ -71,6 +71,7 @@ const state = {
   loading: false,
   dashboard: null,
   liveAgents: [],
+  sessionBudgets: {},
   requestError: null,
   simOpen: false,
   simRole: ROLE_OPTIONS.some((o) => o.value === initialPrefs.simRole) ? initialPrefs.simRole : 'code',
@@ -244,6 +245,25 @@ function liveStateMeta(agentState) {
   return { dotCls: 'is-ready', chipCls: 'is-ok', label: msg('已完成') }
 }
 
+/** Session size against the wrap-up thresholds. The log is matched by working folder, so it is an estimate. */
+function renderSessionBudget(b) {
+  if (!b || typeof b.tokens !== 'number' || typeof b.hours !== 'number') return ''
+  const mTokens = Math.round(b.tokens / 1e6)
+  const nextTokens = (b.tokenSteps || []).find((x) => b.tokens < x)
+  const nextHours = (b.hourSteps || []).find((x) => b.hours < x)
+  const cls = b.stage >= 2 ? 'is-crit' : b.stage === 1 ? 'is-warn' : 'is-ok'
+  const label = b.stage >= 1 ? msg('建議收尾換新 session') : msg('用量正常')
+  const next = [
+    nextTokens ? msg('再 {0}M token', Math.max(1, Math.round((nextTokens - b.tokens) / 1e6))) : '',
+    nextHours ? msg('再 {0} 小時', Math.max(0.1, nextHours - b.hours).toFixed(1)) : '',
+  ].filter(Boolean).join(' · ')
+  return `<div class="live-snippet" title="${esc(msg('依工作資料夾配對最近的對話紀錄，為估計值'))}">
+    <span class="chip ${cls}">${esc(label)}</span>
+    <span class="num">${esc(msg('約 {0}M token · {1} 小時（估計）', mTokens, b.hours.toFixed(1)))}</span>
+    ${next ? `<span class="num">${esc(next)}</span>` : ''}
+  </div>`
+}
+
 function renderLiveAgentsSection() {
   const sorted = sortLiveAgents(state.liveAgents)
   const workingCount = sorted.filter((a) => a.state === 'working').length
@@ -269,6 +289,7 @@ function renderLiveAgentsSection() {
             const rawDesc = a.taskTitle || (a.title && a.title !== a.agent ? a.title : '')
             const desc = rawDesc || (a.kind === 'chat' ? msg('聊天分頁') : msg('終端機'))
             const snippet = cleanSnippet(a.lastMessage)
+            const budgetHtml = renderSessionBudget(state.sessionBudgets[a.agent])
             return `
               <div class="live-row">
                 <div class="live-row-top">
@@ -283,6 +304,7 @@ function renderLiveAgentsSection() {
                   <span class="live-task" title="${esc(desc)}">${esc(desc)}</span>
                   <span class="num" data-started-at="${esc(a.stateStartedAt)}">${esc(formatElapsed(a.stateStartedAt, nowMs, msg))}</span>
                 </div>
+                ${budgetHtml}
                 ${snippet ? `<div class="live-snippet">${esc(snippet)}</div>` : ''}
               </div>
             `
@@ -1310,6 +1332,7 @@ async function fetchDashboard(refresh = false) {
     if (seq !== reqSeq) return
     state.dashboard = res
     state.liveAgents = Array.isArray(res?.liveAgents) ? res.liveAgents : []
+    state.sessionBudgets = res?.sessionBudgets && typeof res.sessionBudgets === 'object' ? res.sessionBudgets : {}
     state.manualSnapshot = null
     state.manualError = null
     if (state.simOpen) {

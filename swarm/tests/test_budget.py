@@ -96,6 +96,30 @@ class Budget(unittest.TestCase):
         two["conversationId"] = "two"  # same file name, other conversation: its own stage
         self.assertIn("injectSteps", self.run_hook(two, "agy", SESSION_BUDGET_MTOKENS="10"))
 
+    def test_report_matches_logs_by_working_folder(self):
+        cwd = "/work/game"
+        old = self.dir / "sessions/2026/01/01/rollout-old.jsonl"
+        new = self.dir / "sessions/2026/01/02/rollout-new.jsonl"
+        for f, tokens, folder in ((old, 1_000_000, cwd), (new, 45_000_000, cwd)):
+            f.parent.mkdir(parents=True)
+            f.write_text(json.dumps({"timestamp": "2026-01-01T00:00:00Z", "type": "session_meta",
+                                     "payload": {"cwd": folder}}) + "\n" + json.dumps({"payload": {
+                "type": "token_count", "info": {"total_token_usage": {"total_tokens": tokens}}}}) + "\n")
+        os.utime(old, (1, 1))
+        other = self.dir / "sessions/2026/01/03/rollout-other.jsonl"
+        other.parent.mkdir(parents=True)
+        other.write_text(json.dumps({"type": "session_meta", "payload": {"cwd": "/work/else"}}) + "\n")
+        env = {**os.environ, "HOME": str(self.dir), "CODEX_HOME": str(self.dir), "CONCLAVE_LANG": "zh-TW",
+               "SESSION_BUDGET_HOURS": "100000", "SESSION_BUDGET_MTOKENS": "30,60"}
+        ask = [{"agent": "codex", "cwd": cwd}, {"agent": "codex", "cwd": "/nowhere"}, {"agent": "agy", "cwd": cwd}]
+        r = subprocess.run([sys.executable, str(SCRIPT), "--report", json.dumps(ask)], capture_output=True,
+                           text=True, env=env)
+        rows = json.loads(r.stdout)
+        self.assertEqual(rows[0]["tokens"], 45_000_000)  # the newest matching log, not the old one
+        self.assertEqual(rows[0]["stage"], 1)
+        self.assertIsNone(rows[1]["tokens"])
+        self.assertIsNone(rows[2]["tokens"])  # agy transcripts do not record a folder
+
 
 if __name__ == "__main__":
     unittest.main()

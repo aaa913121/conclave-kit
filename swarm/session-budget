@@ -1,7 +1,8 @@
 #!/usr/bin/python3
 """Optional UserPromptSubmit/BeforeAgent hook: once a session's cumulative tokens or age
 cross a threshold, tell the agent to wrap up and suggest a fresh session.
-Usage: session-budget [codex|claude|gemini|agy] (default codex). Reads the local session log only.
+Usage: session-budget [codex|claude|gemini|agy] (default codex); or
+`session-budget --report '[{"agent":"codex","cwd":"/path"}]'` for the Orca panel (read-only JSON). Reads the local session log only.
 Never launches an agent, never calls a model, silent on any error.
 Install with `swarm install --budget`."""
 
@@ -84,7 +85,49 @@ def scan(path, host):
     return tokens, age
 
 
+def newest(paths):
+    paths = [p for p in paths if os.path.isfile(p)]
+    return max(paths, key=os.path.getmtime) if paths else None
+
+
+def log_for(agent, cwd):
+    """The newest transcript of this agent whose working folder is `cwd` (an estimate: Orca's own
+    session id is not recorded in the agents' logs). Only Codex and Claude Code record the folder."""
+    if agent == "claude":
+        folder = HOME / ".claude/projects" / cwd.replace("/", "-").replace(".", "-")
+        return newest(glob.glob(str(folder / "*.jsonl")))
+    if agent == "codex":
+        files = sorted(glob.glob(str(CODEX_HOME / "sessions/*/*/*/*.jsonl")), key=os.path.getmtime, reverse=True)
+        for f in files[:80]:
+            try:
+                with open(f, errors="ignore") as fh:
+                    meta = json.loads(fh.readline()).get("payload") or {}
+            except Exception:
+                continue
+            if meta.get("cwd") == cwd:
+                return f
+    return None
+
+
+def report(items):
+    out = []
+    for it in items if isinstance(items, list) else []:
+        agent, cwd = str(it.get("agent") or ""), str(it.get("cwd") or "")
+        row = {"agent": agent, "cwd": cwd, "tokens": None, "hours": None, "stage": 0,
+               "tokenSteps": [int(x) for x in TOKEN_STEPS], "hourSteps": HOUR_STEPS}
+        path = log_for(agent, cwd) if agent in ("codex", "claude") and cwd.startswith("/") else None
+        if path:
+            tokens, age = scan(path, agent)
+            row.update(tokens=int(tokens), hours=round(age, 2),
+                       stage=sum(tokens >= x for x in TOKEN_STEPS) + sum(age >= h for h in HOUR_STEPS))
+        out.append(row)
+    return out
+
+
 def main():
+    if sys.argv[1:2] == ["--report"]:
+        print(json.dumps(report(json.loads(sys.argv[2])), ensure_ascii=False))
+        return
     host = sys.argv[1] if len(sys.argv) > 1 else "codex"
     if host not in ("codex", "claude", "gemini", "agy"):
         return

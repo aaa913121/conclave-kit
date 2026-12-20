@@ -25,6 +25,7 @@ import {
   type RouteHistoryFail,
   type RouteHistoryRecord,
   type RouteQa,
+  type SessionBudget,
   type TokenUsage,
   type RouteRecentItem,
   type UsageReport,
@@ -72,6 +73,17 @@ function resolveUsageBin(swarmBin: string): string | null {
   const repoUsage = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'usage')
   if (fs.existsSync(repoUsage)) return repoUsage
   return null
+}
+
+function resolveBudgetBin(swarmBin: string): string | null {
+  try {
+    const sibling = path.join(path.dirname(fs.realpathSync(swarmBin)), 'session-budget')
+    if (fs.existsSync(sibling)) return sibling
+  } catch {
+    // Ignore when swarmBin is a bare PATH name.
+  }
+  const repoBin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'session-budget')
+  return fs.existsSync(repoBin) ? repoBin : null
 }
 
 function buildEnv(): Record<string, string | undefined> {
@@ -134,6 +146,12 @@ export function runUsageCli(args: string[], signal?: AbortSignal): Promise<strin
   return execPromise(usageBin, args, { timeout: 15_000, signal })
 }
 
+export function runSessionBudgetCli(args: string[], signal?: AbortSignal): Promise<string> {
+  const bin = resolveBudgetBin(resolveSwarmBin())
+  if (!bin) return Promise.reject(new Error('worker.budgetMissing'))
+  return execPromise(bin, args, { timeout: 8_000, signal })
+}
+
 export function runOrcaCli(args: string[], signal?: AbortSignal): Promise<string> {
   return execPromise(resolveOrcaBin(), args, { timeout: 5_000, signal })
 }
@@ -159,6 +177,41 @@ export function setRouteRunnerForTest(fn: RouteRunner | null): void {
 }
 let activeUsageRunner: UsageRunner = runUsageCli
 let activeOrcaCliRunner: OrcaCliRunner = runOrcaCli
+let activeBudgetRunner: (args: string[], signal?: AbortSignal) => Promise<string> = runSessionBudgetCli
+
+export function setBudgetRunnerForTest(fn: ((args: string[], signal?: AbortSignal) => Promise<string>) | null): void {
+  activeBudgetRunner = fn ?? runSessionBudgetCli
+}
+
+/** Read-only: how big each live agent's current session is. Failures just hide the meter. */
+async function loadSessionBudgets(
+  cwd: string,
+  agents: LiveAgent[],
+  signal?: AbortSignal,
+): Promise<Record<string, SessionBudget>> {
+  const names = [...new Set(agents.map((a) => a.agent).filter((n): n is string => n === 'codex' || n === 'claude'))]
+  if (names.length === 0) return {}
+  try {
+    const raw = await activeBudgetRunner(['--report', JSON.stringify(names.map((agent) => ({ agent, cwd })))], signal)
+    const rows: unknown = JSON.parse(raw)
+    const out: Record<string, SessionBudget> = {}
+    for (const r of Array.isArray(rows) ? rows : []) {
+      if (!r || typeof r !== 'object' || typeof r.agent !== 'string') continue
+      if (typeof r.tokens !== 'number' || typeof r.hours !== 'number') continue
+      const nums = (v: unknown): number[] => (Array.isArray(v) ? v.filter((x): x is number => typeof x === 'number') : [])
+      out[r.agent] = {
+        tokens: r.tokens,
+        hours: r.hours,
+        stage: typeof r.stage === 'number' ? r.stage : 0,
+        tokenSteps: nums(r.tokenSteps),
+        hourSteps: nums(r.hourSteps),
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
 
 export function setSwarmRunnerForTest(fn: SwarmRunner | null): void {
   activeRunner = fn ?? runSwarmCli
@@ -766,6 +819,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           checkpoints: [],
           recentRoutes: [],
           insights: null,
+          sessionBudgets: {},
           ...rh,
           fetchedAt: Math.floor(Date.now() / 1000),
         }
@@ -869,6 +923,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         checkpoints: checkpointRes,
         recentRoutes: recentRoutesRes,
         insights: insightsRes,
+        sessionBudgets: await loadSessionBudgets(wsPath, liveAgents, signal),
         ...(await routeHistoryPromise),
         fetchedAt: Math.floor(Date.now() / 1000),
       }

@@ -4,6 +4,7 @@ import * as worker from './worker'
 import {
   parseRouteHistory,
   setOrcaCliRunnerForTest,
+  setBudgetRunnerForTest,
   setRouteRunnerForTest,
   setSwarmRunnerForTest,
   setUsageRunnerForTest,
@@ -767,5 +768,79 @@ test('dashboard.load attaches global route history, caches it and reports failur
     setSwarmRunnerForTest(null)
     setUsageRunnerForTest(null)
     setRouteRunnerForTest(ROUTE_NOT_STUBBED)
+  }
+})
+
+test('dashboard.load reports session budgets per codex/claude agent and survives failures', async () => {
+  const cwd = process.cwd()
+  const calls: string[][] = []
+  setUsageRunnerForTest(async () => JSON.stringify(SAMPLE_USAGE))
+  setOrcaCliRunnerForTest(async () => JSON.stringify({ ok: true, result: { agents: [] } }))
+  setSwarmRunnerForTest(async (args) => {
+    if (args[0] === 'route' && args[1] === 'status') return JSON.stringify({ recent: [] })
+    if (args[0] === 'route') return JSON.stringify({ ...SAMPLE_SNAPSHOT, role: args[2], size: args[3] })
+    if (args[0] === 'handoff') return JSON.stringify({ status: 'list', transfers: [] })
+    if (args[0] === 'resume') return JSON.stringify([])
+    if (args[0] === 'insights') {
+      return JSON.stringify({ schema: 'conclave.insights/1', days: 30, counts: { tasks: 0 }, failures: {}, agents: [], decisions: [], tips: [] })
+    }
+    throw new Error(`unexpected ${args.join(' ')}`)
+  })
+  const row = (agent: string) => ({
+    agent,
+    cwd,
+    tokens: 42_000_000,
+    hours: 4.5,
+    stage: 1,
+    tokenSteps: [30_000_000, 60_000_000],
+    hourSteps: [3, 6],
+  })
+  setBudgetRunnerForTest(async (args) => {
+    calls.push(args)
+    return JSON.stringify([row('codex'), { ...row('claude'), tokens: null, hours: null, stage: 0 }])
+  })
+  const host = mockHost({
+    capabilities: ['workspace:read', 'agent:read'],
+    results: {
+      'workspace.readContext': { workspaceId: 'ws_local', branch: 'main', displayName: 'main', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'ws_local', kind: 'worktree', name: 'main', project: 'conclave-kit', path: cwd, branch: 'main', hostId: 'local' }],
+        truncated: false,
+      },
+      'agents.list': {
+        agents: [
+          { terminalId: null, title: null, agent: 'codex', state: 'working', stateStartedAt: 1797557597, sessionId: null },
+          { terminalId: null, title: null, agent: 'codex', state: 'done', stateStartedAt: 1797516050, sessionId: null },
+          { terminalId: null, title: null, agent: 'claude', state: 'done', stateStartedAt: 1797516050, sessionId: null },
+          { terminalId: null, title: null, agent: 'antigravity', state: 'done', stateStartedAt: 1797516050, sessionId: null },
+        ],
+      },
+    },
+  })
+  try {
+    const w = await mountWorker(worker, { host })
+    const res = await w.request('dashboard.load', {})
+    assert.deepEqual(JSON.parse(JSON.stringify(res)), res)
+    assert.equal(calls.length, 1)
+    const asked = JSON.parse(calls[0][1])
+    assert.deepEqual(asked, [{ agent: 'codex', cwd }, { agent: 'claude', cwd }]) // one per agent, antigravity skipped
+    assert.equal(res.sessionBudgets?.codex?.tokens, 42_000_000)
+    assert.equal(res.sessionBudgets?.codex?.stage, 1)
+    assert.equal(res.sessionBudgets?.claude, undefined) // no matching log: no meter
+    await w.deactivate()
+
+    setBudgetRunnerForTest(async () => {
+      throw new Error('session-budget missing')
+    })
+    const wFail = await mountWorker(worker, { host })
+    const failed = await wFail.request('dashboard.load', {})
+    assert.deepEqual(failed.sessionBudgets, {})
+    assert.equal(failed.liveAgents.length, 4)
+    await wFail.deactivate()
+  } finally {
+    setBudgetRunnerForTest(null)
+    setOrcaCliRunnerForTest(null)
+    setSwarmRunnerForTest(null)
+    setUsageRunnerForTest(null)
   }
 })

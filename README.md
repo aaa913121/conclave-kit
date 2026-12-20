@@ -68,7 +68,7 @@ swarm handoff attach KEY
 
 `swarm/orca-panel/` 是 Orca 外掛，在右側欄顯示三個分頁：
 
-- **總覽**：本專案與其他專案的代理動態、最新回覆摘要，以及交接、checkpoint 與調度的時間軸。另有「誰在做事」與「Token 消耗」：近 7 或 30 天每個代理實際收到、執行、複核了幾次，各場景是否經 Orca 核實，以及主對話與派工各用了多少 token（Claude Code、Codex、OpenCode 2、Kilo 讀本機紀錄）。
+- **總覽**：本專案與其他專案的代理動態、最新回覆摘要，以及交接、checkpoint 與調度的時間軸。另有「誰在做事」與「Token 消耗」：近 7 或 30 天每個代理實際收到、執行、複核了幾次，各場景是否經 Orca 核實，以及主對話與派工各用了多少 token（Claude Code、Codex、OpenCode 2、Kilo 讀本機紀錄）。運作中的 Codex 與 Claude Code 卡片會顯示目前 session 的用量與距離收尾門檻（用 `swarm/session-budget --report` 唯讀計算；依工作資料夾配對最近的紀錄，所以是估計值）。
 - **調度**：四種職能的派工建議、免費與備援候選、近 30 天成效。
 - **額度**：三家的剩餘額度與重置倒數。
 

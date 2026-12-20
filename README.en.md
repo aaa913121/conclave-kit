@@ -68,7 +68,7 @@ Use `--via terminal` to operate directly in the current terminal, or specify `--
 
 `swarm/orca-panel/` is an Orca plugin that shows three tabs in the right sidebar:
 
-- **Overview**: Agent activity for this project and other projects, latest reply summaries, and timelines of hand-offs, checkpoints, and dispatches. It also shows "Who did the work" and "Token usage": over the last 7 or 30 days, how many times each agent received, executed and reviewed work, whether each case was verified against Orca, and how many tokens the main conversation and each dispatch used (read from local records of Claude Code, Codex, OpenCode 2 and Kilo).
+- **Overview**: Agent activity for this project and other projects, latest reply summaries, and timelines of hand-offs, checkpoints, and dispatches. It also shows "Who did the work" and "Token usage": over the last 7 or 30 days, how many times each agent received, executed and reviewed work, whether each case was verified against Orca, and how many tokens the main conversation and each dispatch used (read from local records of Claude Code, Codex, OpenCode 2 and Kilo). Live Codex and Claude Code cards also show the current session's size against the wrap-up thresholds (computed read-only by `swarm/session-budget --report`; the transcript is matched by working folder, so it is an estimate).
 - **Dispatch**: Dispatch recommendations for four roles, free and backup candidates, effectiveness over the last 30 days.
 - **Quota**: Remaining quotas and reset countdowns for the three vendors.
 
