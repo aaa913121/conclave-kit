@@ -16,7 +16,7 @@ swarm route recommend docs small --backend orca --public --json
 
 - 第一個參數為職能，可選 code、architecture、design、story、docs、visual、video、tests、review。第二個為 small、normal（預設）、large 或 critical。前兩種只選主責，large 再找獨立複核，critical 最多三位。缺額表示需要 PM 處理。
 - 預設 Herdr 依 [MODELS.md](../swarm/MODELS.md) 限定角色，Claude 開發、Codex 複核或產圖、agy 測試。Orca 模式依本機整合草案排除 Claude，代號 agy 對應 Orca 的 antigravity。Orca 離線且無有效清單時不派給 Herdr。安裝清單十分鐘後重查，失聯時最多採用一小時內快取。--refresh 強制嘗試重查。
-- 額度讀取沿用 swarm/usage 的本機快取與近期 Codex 用量事件。只取半小時內、尚未過重置時間的已知窗口，列出剩餘百分比。agy 只讀 Gemini Models 群組，不推算 Gemini CLI 的額度。未知不列入直接訂閱候選。最低剩餘 ≤5% 停用，不足 20% 僅保留給 critical。20%、40%、70% 為排序分界，節用窗口全部將在半小時內重置時提高一級。同級參考專案內同職能的通過與返工紀錄、職能順序和耗時。
+- 額度讀取沿用 swarm/usage 的本機快取與近期 Codex 用量事件。只取半小時內、尚未過重置時間的已知窗口，列出剩餘百分比。agy 只讀 Gemini Models 群組。全域 `agent-route` 的第三個代理就是 agy（取代已停用的 Gemini CLI），可用與否看 `agy` 指令是否存在；舊的 `hook gemini` 設定仍可呼叫，不會報錯。未知不列入直接訂閱候選。最低剩餘 ≤5% 停用，不足 20% 僅保留給 critical。20%、40%、70% 為排序分界，節用窗口全部將在半小時內重置時提高一級。同級參考專案內同職能的通過與返工紀錄、職能順序和耗時。
 - 預設私有。--public 僅用於確定公開且無敏感內容的小修、文件、測試草稿及初審。此時才優先考慮已啟用且符合規則的免費或本機模型。候選不代表已登入、目前仍免費或還有額度。先核對執行環境、模型及權限，無法鎖定模型就跳過。工作樹不是安全沙箱，請勿讓免費服務接觸未公開程式碼。
 - 有需要時，將信任的候選登記於 `~/.config/conclave-kit/route/pool.json`。沒有這個檔且未另設 CONCLAVE_CONFIG 時會沿用本機 `~/.local/share/agent-route/pool.json`。以代理 ID 為鍵，範例如下。請用實際的固定模型取代範例，確認後才啟用。OpenCode 2 與 Kilo 會另外核對本機預設模型、付費來源封鎖及專案覆寫。
 

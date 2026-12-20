@@ -2,7 +2,7 @@
 """Local advisory routing. Never launches an agent or records request text."""
 
 import subprocess
-import argparse, datetime as dt, errno, fcntl, json, os, re, secrets, shutil, stat, sys, tempfile, time
+import argparse, datetime as dt, errno, fcntl, json, os, re, runpy, secrets, shutil, stat, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -15,17 +15,18 @@ STATE_ENV = os.environ.get("AGENT_ROUTE_STATE")
 ROOT = Path(STATE_ENV) if STATE_ENV else HOME / ".local/state/agent-route"
 LEGACY_ROOT = Path(tempfile.gettempdir()) / ("agent-route-" + str(os.getuid()))
 RECORD = re.compile(r"[0-9a-f]{12}\.(json|done|[a-z][a-z0-9_-]{0,63}\.fail)|[a-z][a-z0-9_-]{0,63}\.pause")
-NAMES = ("codex", "claude", "gemini")
+# Gemini CLI was replaced by Antigravity CLI (agy), whose Gemini Models quota is the third pool.
+NAMES = ("codex", "claude", "agy")
 ROLES = {
-    "code": "codex claude gemini",
-    "architecture": "codex claude gemini",
-    "visual": "gemini claude codex",
-    "video": "gemini codex claude",
-    "design": "claude codex gemini",
-    "story": "claude gemini codex",
-    "review": "claude codex gemini",
-    "tests": "codex gemini claude",
-    "docs": "gemini claude codex",
+    "code": "codex claude agy",
+    "architecture": "codex claude agy",
+    "visual": "agy claude codex",
+    "video": "agy codex claude",
+    "design": "claude codex agy",
+    "story": "claude agy codex",
+    "review": "claude codex agy",
+    "tests": "codex agy claude",
+    "docs": "agy claude codex",
 }
 CONFIG = HOME / ".local/share/agent-route/pool.json"
 SAFE = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -722,6 +723,25 @@ def quota(name, now):
             p = HOME / ".claude/rate_limits_cache.json"
             t, data = p.stat().st_mtime, json.loads(p.read_text())["rate_limits"]
             keys = ("five_hour", "seven_day")
+        elif name == "agy":
+            u = runpy.run_path(str(Path(__file__).resolve().parent / "usage"))
+            data, t = u["agy_newest"]()  # reads caches only; never refreshes or logs in
+            keys = ()
+            if 0 <= now - t <= 1800:
+                for g in (data or {}).get("groups", []):
+                    if g.get("name") != "Gemini Models":
+                        continue
+                    for b in g.get("buckets", []):
+                        frac = b.get("remaining_fraction")
+                        reset = u["to_epoch"](b.get("reset_time"))
+                        if (not b.get("disabled") and type(frac) in (int, float) and 0 <= frac <= 1
+                                and (not reset or reset > now)):
+                            key = {"5h": "five_hour", "weekly": "seven_day"}.get(b.get("window"))
+                            if key:
+                                result["windows"].append([key, round(100 * frac, 1), reset])
+                if result["windows"]:
+                    result["asof"] = int(t)
+            return result
         else:
             return result
         if not 0 <= now - t <= 1800:
@@ -953,7 +973,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd")
     for cmd in ["hook", "begin"]:
         c = sub.add_parser(cmd)
-        c.add_argument("host", choices=NAMES)
+        c.add_argument("host", choices=NAMES + ("gemini",))  # old Gemini CLI hook entries stay valid
         if cmd == "begin":
             c.add_argument("role", choices=ROLES)
             c.add_argument("size", choices=["small", "normal", "large", "critical"])

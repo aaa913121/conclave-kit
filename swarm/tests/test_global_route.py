@@ -36,6 +36,29 @@ class GlobalRouteTest(unittest.TestCase):
         data.update(extra)
         return self.write(key + ".json", data)
 
+    def test_third_pool_is_agy_with_gemini_models_quota(self):
+        self.assertEqual(self.mod["NAMES"], ("codex", "claude", "agy"))
+        for pool in self.mod["ROLES"].values():
+            self.assertEqual(sorted(pool.split()), sorted(self.mod["NAMES"]))
+        now = time.time()
+        reset = "2026-12-23T10:58:00Z"
+        data = {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.25, "reset_time": reset},
+                {"window": "5h", "remaining_fraction": 1, "reset_time": None},
+                {"window": "weekly", "remaining_fraction": 0.9, "disabled": True}]},
+            {"name": "Claude and GPT models", "buckets": [{"window": "weekly", "remaining_fraction": 0.1}]}]}
+        fake = {"agy_newest": lambda: (data, now), "to_epoch": lambda v: 4_000_000_000 if v else None}
+        quota = self.mod["quota"]
+        with patch.dict(quota.__globals__, {"runpy": type("R", (), {"run_path": staticmethod(lambda *_: fake)}),
+                                            "shutil": type("S", (), {"which": staticmethod(lambda n: "/x/" + n)})}):
+            got = quota("agy", now)
+            stale = {"agy_newest": lambda: (data, now - 7200), "to_epoch": fake["to_epoch"]}
+            with patch.dict(quota.__globals__, {"runpy": type("R", (), {"run_path": staticmethod(lambda *_: stale)})}):
+                self.assertEqual(quota("agy", now)["windows"], [])  # older than 30 minutes is unknown
+        self.assertEqual(got["windows"], [["seven_day", 25.0, 4_000_000_000], ["five_hour", 100.0, None]])
+        self.assertTrue(got["available"])
+
     def test_default_root_is_persistent(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("AGENT_ROUTE_STATE", None)
