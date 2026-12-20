@@ -14,7 +14,8 @@ class Budget(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
-        self.log = self.dir / "rollout-abc.jsonl"
+        (self.dir / "sessions").mkdir()
+        self.log = self.dir / "sessions/rollout-abc.jsonl"
         self.state = self.dir / "state.json"
 
     def write(self, tokens):
@@ -23,10 +24,10 @@ class Budget(unittest.TestCase):
                     "type": "token_count", "info": {"total_token_usage": {"total_tokens": tokens}}}}]
         self.log.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
 
-    def run_hook(self, payload, **env):
-        e = {**os.environ, "CONCLAVE_LANG": "zh-TW", "SESSION_BUDGET_STATE": str(self.state),
+    def run_hook(self, payload, host="codex", **env):
+        e = {**os.environ, "HOME": str(self.dir), "CONCLAVE_LANG": "zh-TW", "SESSION_BUDGET_STATE": str(self.state),
              "SESSION_BUDGET_HOURS": "100000", "CODEX_HOME": str(self.dir), **env}
-        r = subprocess.run([sys.executable, str(SCRIPT)], input=json.dumps(payload), capture_output=True,
+        r = subprocess.run([sys.executable, str(SCRIPT), host], input=json.dumps(payload), capture_output=True,
                            text=True, env=e)
         self.assertEqual(r.returncode, 0)
         return r.stdout
@@ -44,13 +45,39 @@ class Budget(unittest.TestCase):
 
     def test_session_id_lookup_and_junk(self):
         self.write(50_000_000)
-        out = self.run_hook({"session_id": "abc"}, SESSION_BUDGET_MTOKENS="10")
-        self.assertEqual(out, "")  # logs are searched under CODEX_HOME/sessions only
-        (self.dir / "sessions").mkdir()
-        self.log.rename(self.dir / "sessions/rollout-abc.jsonl")
         self.assertIn("session-budget", self.run_hook({"session_id": "abc"}, SESSION_BUDGET_MTOKENS="10"))
         self.assertEqual(self.run_hook({}), "")
         self.assertEqual(self.run_hook({"session_id": "../x"}), "")
+        outside = self.dir / "other.jsonl"
+        outside.write_text(self.log.read_text())  # transcript paths outside the agents' folders are ignored
+        self.assertEqual(self.run_hook({"transcript_path": str(outside)}, SESSION_BUDGET_MTOKENS="10"), "")
+
+    def test_claude_dedupes_streamed_replies(self):
+        log = self.dir / ".claude/projects/p/s.jsonl"
+        log.parent.mkdir(parents=True)
+        use = {"input_tokens": 2, "cache_creation_input_tokens": 3_000_000, "cache_read_input_tokens": 5_000_000,
+               "output_tokens": 1_000_000}
+        rows = [{"type": "user", "timestamp": "2026-01-01T00:00:00Z"},
+                {"type": "assistant", "uuid": "a", "message": {"id": "m1", "usage": use}},
+                {"type": "assistant", "uuid": "b", "message": {"id": "m1", "usage": use}}]  # same reply twice
+        log.write_text("\n".join(json.dumps(r) for r in rows))
+        out = json.loads(self.run_hook({"transcript_path": str(log)}, "claude", SESSION_BUDGET_MTOKENS="8,20"))
+        hook = out["hookSpecificOutput"]
+        self.assertEqual(hook["hookEventName"], "UserPromptSubmit")
+        self.assertIn("約 9M", hook["additionalContext"])  # 9M once, not 18M
+
+    def test_gemini_chat_file_and_roots(self):
+        chat = self.dir / ".gemini/tmp/x/chats/c.json"
+        chat.parent.mkdir(parents=True)
+        chat.write_text(json.dumps({"startTime": "2026-01-01T00:00:00Z", "messages": [
+            {"type": "user"}, {"type": "gemini", "id": "1", "tokens": {"total": 6_000_000}},
+            {"type": "gemini", "id": "2", "tokens": {"total": 7_000_000}}]}))
+        out = json.loads(self.run_hook({"transcript_path": str(chat)}, "gemini", SESSION_BUDGET_MTOKENS="10"))
+        self.assertNotIn("hookEventName", out["hookSpecificOutput"])
+        self.assertIn("約 13M", out["hookSpecificOutput"]["additionalContext"])
+        outside = self.dir / "elsewhere.json"
+        outside.write_text(chat.read_text())
+        self.assertEqual(self.run_hook({"transcript_path": str(outside)}, "gemini", SESSION_BUDGET_MTOKENS="1"), "")
 
 
 if __name__ == "__main__":

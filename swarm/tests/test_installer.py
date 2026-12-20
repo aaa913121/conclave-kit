@@ -109,6 +109,13 @@ class Installer(unittest.TestCase):
         self.assertTrue(entries[1]["hooks"][0]["command"].endswith("/swarm/session-budget"))
         self.assertFalse(self.cli.exists())  # --budget touches no links or rules
         self.assertIn(".codex/hooks.json budget enabled managed", self.call("install", "--status"))
+        claude = self.home / ".claude/settings.json"
+        claude.parent.mkdir()
+        claude.write_text(json.dumps({"hooks": {"UserPromptSubmit": [mine]}}))
+        self.call("install", "--budget")
+        cmd = json.loads(claude.read_text())["hooks"]["UserPromptSubmit"][1]["hooks"][0]["command"]
+        self.assertTrue(cmd.endswith("/swarm/session-budget claude"))
+        self.assertEqual(len(json.loads(codex.read_text())["hooks"]["UserPromptSubmit"]), 2)  # codex untouched
         self.assertIn("無需變更", self.call("install", "--budget"))
         self.call("install", "--hooks")  # routing hook shares the file; both coexist
         self.assertEqual(len(json.loads(codex.read_text())["hooks"]["UserPromptSubmit"]), 3)
@@ -119,6 +126,7 @@ class Installer(unittest.TestCase):
         self.call("install", "--budget")
         self.call("uninstall")  # plain uninstall removes both
         self.assertEqual(json.loads(codex.read_text())["hooks"]["UserPromptSubmit"], [mine])
+        self.assertEqual(json.loads(claude.read_text())["hooks"]["UserPromptSubmit"], [mine])
 
     def test_bad_settings_untouched(self):
         bad = self.home / ".claude/settings.json"

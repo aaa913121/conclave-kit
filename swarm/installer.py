@@ -29,8 +29,8 @@ HOOKS = (
     (".codex/hooks.json", "UserPromptSubmit", "codex", 5),
     (".gemini/settings.json", "BeforeAgent", "gemini", 5000),
 )
-# Optional per-turn session-budget reminder (Codex only: it reads Codex session logs).
-BUDGET_HOOKS = ((".codex/hooks.json", "UserPromptSubmit", "codex", 5),)
+# Optional per-turn session-budget reminder, same hosts and events as HOOKS.
+BUDGET_HOOKS = HOOKS
 
 
 def hook_command(home, host):
@@ -43,8 +43,13 @@ def hook_entries(doc, event):
     return entries if isinstance(entries, list) else []
 
 
-def budget_command():
-    return str(ROOT / "swarm/session-budget")
+def budget_command(host):
+    # Codex keeps the bare command so an earlier install stays trusted; the others name their host.
+    return str(ROOT / "swarm/session-budget") + ("" if host == "codex" else " " + host)
+
+
+def budget_needle(host):
+    return "swarm/session-budget" + ("" if host == "codex" else " " + host)
 
 
 def has_hook(doc, event, host):
@@ -152,7 +157,7 @@ def apply(home, a, statefile):
             path = home / name
             if path.parent.is_dir():
                 _, doc = load_settings(path)
-                print(name, "budget", "enabled" if has_command(doc, event, "swarm/session-budget") else "off",
+                print(name, "budget", "enabled" if has_command(doc, event, budget_needle(host)) else "off",
                       "managed" if name in state.get("budget", {}) else "")
         print("PATH", shutil.which("swarm") or t('未找到 swarm'))
         return
@@ -215,7 +220,7 @@ def apply(home, a, statefile):
     if a.hooks or (not install and not a.advanced and not a.budget):
         plan += [(hooks, spec, hook_command(home, spec[2]), f"agent-route hook {spec[2]}") for spec in HOOKS]
     if a.budget or (not install and not a.advanced and not a.hooks):
-        plan += [(budget, spec, budget_command(), "swarm/session-budget") for spec in BUDGET_HOOKS]
+        plan += [(budget, spec, budget_command(spec[2]), budget_needle(spec[2])) for spec in BUDGET_HOOKS]
     docs, touched = {}, set()
     for store, (name, event, host, timeout), cmd, needle in plan:
         path = home / name
@@ -315,7 +320,7 @@ def main(argv):
     group.add_argument(
         "--budget",
         action="store_true",
-        help=t('安裝時另加 session 用量提醒 hook（僅 Codex）；解除時只移除該 hook'),
+        help=t('安裝時另加 session 用量提醒 hook（Claude Code、Codex、Gemini CLI）；解除時只移除該 hook'),
     )
     if argv[0] == "install":
         group.add_argument("--cli-only", action="store_true", help=t('僅建立 CLI 連結'))

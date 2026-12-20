@@ -147,7 +147,7 @@ EN = {
     '檔案已變更 {0}': 'File changed: {0}',
     '請把以下設定加到 shell 設定檔：export PATH="$HOME/.local/bin:$PATH"': 'Add this to your shell profile: export PATH="$HOME/.local/bin:$PATH"',
     '完成。請在新對話確認技能與規則。': 'Done. Check skills and rules in a new chat.',
-    '安裝時另加 session 用量提醒 hook（僅 Codex）；解除時只移除該 hook': 'On install, also add the session-budget reminder hook (Codex only); on uninstall, remove only that hook',
+    '安裝時另加 session 用量提醒 hook（Claude Code、Codex、Gemini CLI）；解除時只移除該 hook': 'On install, also add the session-budget reminder hook (Claude Code, Codex, Gemini CLI); on uninstall, remove only that hook',
     '[session-budget] 本對話已累計約 {0}M token、{1} 小時。每輪都會重讀整段上下文，額度消耗會持續放大。請在目前這一步完成並驗證後，更新專案進度檔並用 swarm checkpoint 存檔，再建議使用者開新 session 續作；不要為此中斷進行到一半的修改。': '[session-budget] This chat has used about {0}M tokens over {1} hours. Every turn re-reads the whole context, so usage keeps compounding. Once the current step is done and verified, update the project progress file, save with swarm checkpoint, and suggest the user start a fresh session. Do not interrupt a half-finished change.',
     '安裝時加入交接規則；解除時只移除規則': 'Add hand-off rules on install; on uninstall, remove only the rules',
     '安裝時另加每輪調度 hook（Claude Code、Codex、Gemini CLI）；解除時只移除 hook': 'Add per-turn routing hooks for Claude Code, Codex and Gemini CLI on install; on uninstall, remove only the hooks',
