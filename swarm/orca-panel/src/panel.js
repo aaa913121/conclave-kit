@@ -334,7 +334,7 @@ function renderLiveAgentsSection() {
             const rawDesc = a.taskTitle || (a.title && a.title !== a.agent ? a.title : '')
             const desc = rawDesc || (a.kind === 'chat' ? msg('聊天分頁') : msg('終端機'))
             const snippet = cleanSnippet(a.lastMessage)
-            const rawBudget = state.sessionBudgets[a.agent]
+            const rawBudget = state.sessionBudgets[a.budgetKey]
             // The log is matched by folder: a chat that started after the log's last write has no log yet.
             const startedMs = a.stateStartedAt > 1e12 ? a.stateStartedAt : a.stateStartedAt * 1000
             const ownsLog = !rawBudget || !rawBudget.updatedAt || !startedMs || startedMs <= rawBudget.updatedAt + 5000
@@ -1478,6 +1478,7 @@ async function refreshLiveAgentsOnly() {
         stateStartedAt: typeof a.stateStartedAt === 'number' ? a.stateStartedAt : 0,
         sessionId: a.sessionId ?? null,
         orcaSessionId: prev?.orcaSessionId ?? null,
+        budgetKey: prev?.budgetKey ?? (a.agent === 'codex' || a.agent === 'claude' ? a.agent : null),
         taskTitle: a.task?.title ?? null,
         lastMessage: prev?.lastMessage ?? null,
       }

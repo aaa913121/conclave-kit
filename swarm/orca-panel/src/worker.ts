@@ -191,17 +191,22 @@ async function loadSessionBudgets(
   agents: LiveAgent[],
   signal?: AbortSignal,
 ): Promise<Record<string, SessionBudget>> {
-  const names = [...new Set(agents.map((a) => a.agent).filter((n): n is string => n === 'codex' || n === 'claude'))]
-  if (names.length === 0) return {}
+  const wanted = new Map<string, { agent: string; cwd: string }>()
+  for (const a of agents) {
+    if (a.budgetKey && a.agent) wanted.set(a.budgetKey, { agent: a.agent, cwd: a.budgetKey.includes('@') ? a.budgetKey.slice(a.budgetKey.indexOf('@') + 1) : cwd })
+  }
+  if (wanted.size === 0) return {}
+  const keys = [...wanted.keys()]
   try {
-    const raw = await activeBudgetRunner(['--report', JSON.stringify(names.map((agent) => ({ agent, cwd })))], signal)
+    const raw = await activeBudgetRunner(['--report', JSON.stringify(keys.map((k) => wanted.get(k)))], signal)
     const rows: unknown = JSON.parse(raw)
     const out: Record<string, SessionBudget> = {}
-    for (const r of Array.isArray(rows) ? rows : []) {
-      if (!r || typeof r !== 'object' || typeof r.agent !== 'string') continue
-      if (typeof r.tokens !== 'number' || typeof r.hours !== 'number') continue
+    const list = Array.isArray(rows) ? rows : []
+    list.forEach((r, i) => {
+      if (!r || typeof r !== 'object' || typeof r.agent !== 'string' || !keys[i]) return
+      if (typeof r.tokens !== 'number' || typeof r.hours !== 'number') return
       const nums = (v: unknown): number[] => (Array.isArray(v) ? v.filter((x): x is number => typeof x === 'number') : [])
-      out[r.agent] = {
+      out[keys[i]] = {
         tokens: r.tokens,
         hours: r.hours,
         stage: typeof r.stage === 'number' ? r.stage : 0,
@@ -209,7 +214,7 @@ async function loadSessionBudgets(
         hourSteps: nums(r.hourSteps),
         updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : null,
       }
-    }
+    })
     return out
   } catch {
     return {}
@@ -595,6 +600,14 @@ function matchesWorkspace(c: OrcaCliAgent, ws: WorkspaceResolution): boolean {
   )
 }
 
+/** Sizes are looked up per agent and folder; a chat in another workspace must not borrow ours. */
+function budgetKeyFor(agent: string | null | undefined, worktreeId: string | null | undefined, wsPath: string | null): string | null {
+  if (agent !== 'codex' && agent !== 'claude') return null
+  const own = worktreeId?.includes('::') ? worktreeId.split('::').slice(1).join('::') : ''
+  if (own && own !== wsPath) return `${agent}@${own}`
+  return agent
+}
+
 async function loadLiveAgents(
   orca: OrcaWorkerApi,
   ws: WorkspaceResolution,
@@ -678,6 +691,7 @@ async function loadLiveAgents(
       stateStartedAt: typeof a.stateStartedAt === 'number' ? a.stateStartedAt : 0,
       sessionId: a.sessionId ?? null,
       orcaSessionId: matched?.orcaSessionId ?? null,
+      budgetKey: budgetKeyFor(a.agent, matched?.worktreeId, ws.path),
       taskTitle: a.task?.title ?? null,
       lastMessage: matched?.lastAssistantMessage ?? null,
     }

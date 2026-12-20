@@ -151,6 +151,8 @@ export type LiveAgent = {
   sessionId: string | null
   /** Orca's own session id (`orca agent list`); chats need it for `orca agent send`/launch actions. */
   orcaSessionId: string | null
+  /** Key into `sessionBudgets` for this agent (its own workspace folder); null when no size applies. */
+  budgetKey: string | null
   taskTitle: string | null
   lastMessage: string | null
 }
