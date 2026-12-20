@@ -13,6 +13,8 @@ import {
   type CrossProjectAgent,
   type DashboardInput,
   type DashboardResult,
+  type FreshChatInput,
+  type FreshChatResult,
   type HandoffTransfer,
   type InsightsReport,
   type LiveAgent,
@@ -205,6 +207,7 @@ async function loadSessionBudgets(
         stage: typeof r.stage === 'number' ? r.stage : 0,
         tokenSteps: nums(r.tokenSteps),
         hourSteps: nums(r.hourSteps),
+        updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : null,
       }
     }
     return out
@@ -555,6 +558,36 @@ async function loadCliAgentMetadata(orca: OrcaWorkerApi, signal?: AbortSignal): 
   }
 }
 
+const FRESH_CHAT_AGENTS = new Set(['claude', 'codex'])
+
+/**
+ * Orca refuses `orca agent send <chat> /clear`, so a fresh session is a new chat of the same
+ * agent in the same workspace, focused; the old chat stays in its tab. No --model: the new
+ * chat uses the person's Orca setting for that agent.
+ */
+export async function startFreshChat(orcaSessionId: unknown, signal?: AbortSignal): Promise<FreshChatResult> {
+  if (typeof orcaSessionId !== 'string' || !/^[A-Za-z0-9-]{8,80}$/.test(orcaSessionId)) {
+    return { ok: false, error: 'worker.freshInvalid' }
+  }
+  const agents = parseOrcaCliAgents(await activeOrcaCliRunner(['agent', 'list', '--json'], signal))
+  const chat = agents.find((c) => c.orcaSessionId === orcaSessionId)
+  if (!chat || chat.kind !== 'chat' || !chat.agent || !FRESH_CHAT_AGENTS.has(chat.agent) || !chat.worktreeId) {
+    return { ok: false, error: 'worker.freshNotFound' }
+  }
+  const raw = await activeOrcaCliRunner(
+    ['agent', 'launch', '--agent', chat.agent, '--surface', 'chat', '--worktree', `id:${chat.worktreeId}`, '--focus', '--json'],
+    signal,
+  )
+  try {
+    const parsed = JSON.parse(raw) as { ok?: unknown; error?: { message?: unknown } }
+    if (parsed.ok === true) return { ok: true }
+    const message = typeof parsed.error?.message === 'string' ? parsed.error.message : ''
+    return { ok: false, error: message || 'worker.freshFailed' }
+  } catch {
+    return { ok: false, error: 'worker.freshFailed' }
+  }
+}
+
 function matchesWorkspace(c: OrcaCliAgent, ws: WorkspaceResolution): boolean {
   return Boolean(
     (ws.id && c.worktreeId === ws.id) ||
@@ -644,6 +677,7 @@ async function loadLiveAgents(
       state: a.state,
       stateStartedAt: typeof a.stateStartedAt === 'number' ? a.stateStartedAt : 0,
       sessionId: a.sessionId ?? null,
+      orcaSessionId: matched?.orcaSessionId ?? null,
       taskTitle: a.task?.title ?? null,
       lastMessage: matched?.lastAssistantMessage ?? null,
     }
@@ -748,6 +782,16 @@ export default function activate(orca: OrcaWorkerApi): void {
         workspaceName: wsName,
         error: message || 'worker.runRoute',
       }
+    }
+  })
+
+  orca.panels.handle('session.fresh', async (input: FreshChatInput | undefined, { signal }): Promise<FreshChatResult> => {
+    try {
+      return await startFreshChat(input?.orcaSessionId, signal)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      orca.log(`session.fresh failed: ${message}`)
+      return { ok: false, error: message || 'worker.freshFailed' }
     }
   })
 

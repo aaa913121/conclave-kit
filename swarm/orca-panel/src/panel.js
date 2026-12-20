@@ -85,6 +85,8 @@ const state = {
   manualError: null,
   copiedKey: null,
   routeDays: initialPrefs.routeDays === 30 ? 30 : 7,
+  // New-chat button on a live chat card: { id, phase: 'confirm' | 'busy' | 'done' | 'error', error? }
+  fresh: null,
 }
 
 let reqSeq = 0
@@ -246,22 +248,65 @@ function liveStateMeta(agentState) {
 }
 
 /** Session size against the wrap-up thresholds. The log is matched by working folder, so it is an estimate. */
-function renderSessionBudget(b) {
-  if (!b || typeof b.tokens !== 'number' || typeof b.hours !== 'number') return ''
+function renderSessionBudget(b, actionHtml = '') {
+  if (!b || typeof b.tokens !== 'number' || typeof b.hours !== 'number') {
+    return actionHtml ? `<div class="live-budget">${actionHtml}</div>` : ''
+  }
   const mTokens = Math.round(b.tokens / 1e6)
   const nextTokens = (b.tokenSteps || []).find((x) => b.tokens < x)
   const nextHours = (b.hourSteps || []).find((x) => b.hours < x)
   const cls = b.stage >= 2 ? 'is-crit' : b.stage === 1 ? 'is-warn' : 'is-ok'
-  const label = b.stage >= 1 ? msg('建議收尾換新 session') : msg('用量正常')
+  const label = b.stage >= 1 ? msg('建議換新') : msg('用量正常')
   const next = [
     nextTokens ? msg('再 {0}M token', Math.max(1, Math.round((nextTokens - b.tokens) / 1e6))) : '',
     nextHours ? msg('再 {0} 小時', Math.max(0.1, nextHours - b.hours).toFixed(1)) : '',
   ].filter(Boolean).join(' · ')
-  return `<div class="live-snippet" title="${esc(msg('依工作資料夾配對最近的對話紀錄，為估計值'))}">
+  // Thresholds and the estimate note live in the tooltip to keep the card to one line.
+  const tip = [b.stage >= 1 ? msg('建議收尾換新 session') : '', msg('約 {0}M token · {1} 小時（估計）', mTokens, b.hours.toFixed(1)), next, msg('依工作資料夾配對最近的對話紀錄，為估計值')]
+    .filter(Boolean).join('\n')
+  return `<div class="live-budget" title="${esc(tip)}">
     <span class="chip ${cls}">${esc(label)}</span>
-    <span class="num">${esc(msg('約 {0}M token · {1} 小時（估計）', mTokens, b.hours.toFixed(1)))}</span>
-    ${next ? `<span class="num">${esc(next)}</span>` : ''}
+    <span class="num live-budget-num">${esc(`${mTokens}M · ${b.hours.toFixed(1)}h`)}</span>
+    ${actionHtml}
   </div>`
+}
+
+const FRESH_CHAT_AGENTS = ['claude', 'codex']
+
+/** Orca refuses /clear sent to a chat, so this opens a new chat of the same agent beside it. */
+function renderFreshChat(a) {
+  if (a.kind !== 'chat' || !a.orcaSessionId || !FRESH_CHAT_AGENTS.includes(a.agent)) return ''
+  const id = esc(a.orcaSessionId)
+  const f = state.fresh && state.fresh.id === a.orcaSessionId ? state.fresh : null
+  let body = `<button type="button" class="btn is-compact" data-action="fresh-ask" data-session="${id}">${esc(msg('開新對話'))}</button>`
+  if (f?.phase === 'confirm') {
+    body = `<span title="${esc(msg('在這個工作區開新對話？舊對話會留在原分頁。'))}">${esc(msg('開新對話？'))}</span>
+      <button type="button" class="btn is-compact is-accent" data-action="fresh-go" data-session="${id}">${esc(msg('確定'))}</button>
+      <button type="button" class="btn is-compact" data-action="fresh-cancel">${esc(msg('取消'))}</button>`
+  } else if (f?.phase === 'busy') {
+    body = `<span>${esc(msg('開啟中…'))}</span>`
+  } else if (f?.phase === 'done') {
+    body = `<span class="chip is-ok">${esc(msg('已開新對話'))}</span>`
+  } else if (f?.phase === 'error') {
+    body = `<span class="chip is-crit" title="${esc(msg(f.error || 'worker.freshFailed'))}">${esc(msg('開新對話失敗'))}</span>${body}`
+  }
+  return `<span class="live-actions">${body}</span>`
+}
+
+async function startFreshChat(orcaSessionId) {
+  const orcaApi = globalThis.orca
+  state.fresh = { id: orcaSessionId, phase: 'busy' }
+  renderAll()
+  try {
+    const res = await orcaApi.plugin.request('session.fresh', { orcaSessionId }, { timeoutMs: 15_000 })
+    state.fresh = res?.ok
+      ? { id: orcaSessionId, phase: 'done' }
+      : { id: orcaSessionId, phase: 'error', error: res?.error || 'worker.freshFailed' }
+  } catch (err) {
+    state.fresh = { id: orcaSessionId, phase: 'error', error: (err && err.message) || 'worker.freshFailed' }
+  }
+  renderAll()
+  if (state.fresh?.phase === 'done') void fetchDashboard(false)
 }
 
 function renderLiveAgentsSection() {
@@ -289,7 +334,11 @@ function renderLiveAgentsSection() {
             const rawDesc = a.taskTitle || (a.title && a.title !== a.agent ? a.title : '')
             const desc = rawDesc || (a.kind === 'chat' ? msg('聊天分頁') : msg('終端機'))
             const snippet = cleanSnippet(a.lastMessage)
-            const budgetHtml = renderSessionBudget(state.sessionBudgets[a.agent])
+            const rawBudget = state.sessionBudgets[a.agent]
+            // The log is matched by folder: a chat that started after the log's last write has no log yet.
+            const startedMs = a.stateStartedAt > 1e12 ? a.stateStartedAt : a.stateStartedAt * 1000
+            const ownsLog = !rawBudget || !rawBudget.updatedAt || !startedMs || startedMs <= rawBudget.updatedAt + 5000
+            const budgetHtml = ownsLog ? renderSessionBudget(rawBudget, renderFreshChat(a)) : ''
             return `
               <div class="live-row">
                 <div class="live-row-top">
@@ -1428,6 +1477,7 @@ async function refreshLiveAgentsOnly() {
         state: a.state,
         stateStartedAt: typeof a.stateStartedAt === 'number' ? a.stateStartedAt : 0,
         sessionId: a.sessionId ?? null,
+        orcaSessionId: prev?.orcaSessionId ?? null,
         taskTitle: a.task?.title ?? null,
         lastMessage: prev?.lastMessage ?? null,
       }
@@ -1550,6 +1600,15 @@ function wireStaticListeners() {
       state.manualSnapshot = parsed.data
       state.manualError = null
       switchTab('routing')
+    } else if (action === 'fresh-ask') {
+      state.fresh = { id: actionEl.getAttribute('data-session'), phase: 'confirm' }
+      renderAll()
+    } else if (action === 'fresh-cancel') {
+      state.fresh = null
+      renderAll()
+    } else if (action === 'fresh-go') {
+      const id = actionEl.getAttribute('data-session')
+      if (id && state.fresh?.phase === 'confirm') void startFreshChat(id)
     } else if (action === 'clear-manual') {
       state.manualSnapshot = null
       state.manualError = null

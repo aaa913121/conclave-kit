@@ -2,6 +2,15 @@
 // translatable even when the user switches languages after a request.
 const messages = {
   "建議收尾換新 session": "Wrap up and start a new session",
+  "開新對話": "New chat",
+  "開新對話？": "New chat?",
+  "建議換新": "Start fresh",
+  "開新對話失敗": "New chat failed",
+  "在這個工作區開新對話？舊對話會留在原分頁。": "Start a new chat in this workspace? The old chat stays in its tab.",
+  "確定": "Confirm",
+  "取消": "Cancel",
+  "開啟中…": "Opening…",
+  "已開新對話": "New chat opened",
   "用量正常": "Usage OK",
   "再 {0}M token": "{0}M tokens to next step",
   "再 {0} 小時": "{0} h to next step",
@@ -342,7 +351,10 @@ const workerZh = {
   "worker.workspaceRead": "無法讀取工作區狀態。",
   "worker.usageRead": "無法讀取額度資料。",
   "worker.historyFormat": "調度紀錄格式無法辨識，請更新 agent-route。",
-  "worker.historyRead": "無法讀取調度紀錄。"
+  "worker.historyRead": "無法讀取調度紀錄。",
+  "worker.freshInvalid": "無效的對話編號。",
+  "worker.freshNotFound": "找不到這個聊天，可能已關閉。",
+  "worker.freshFailed": "無法開新對話。"
 }
 const workerEn = {
   "worker.exec": "{0} failed",
@@ -363,7 +375,10 @@ const workerEn = {
   "worker.workspaceRead": "Could not read workspace status.",
   "worker.usageRead": "Could not load quota.",
   "worker.historyFormat": "Unrecognized routing history. Update agent-route.",
-  "worker.historyRead": "Could not load routing history."
+  "worker.historyRead": "Could not load routing history.",
+  "worker.freshInvalid": "Invalid chat id.",
+  "worker.freshNotFound": "Chat not found. It may have been closed.",
+  "worker.freshFailed": "Could not start a new chat."
 }
 
 export const dictionaries = {

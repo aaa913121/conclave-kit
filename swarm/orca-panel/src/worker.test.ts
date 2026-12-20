@@ -844,3 +844,40 @@ test('dashboard.load reports session budgets per codex/claude agent and survives
     setUsageRunnerForTest(null)
   }
 })
+
+test('session.fresh opens a new chat of the same agent in the same workspace', async () => {
+  const calls: string[][] = []
+  const list = JSON.stringify({
+    ok: true,
+    result: {
+      agents: [
+        { orcaSessionId: 'chat-claude-0001', kind: 'chat', agent: 'claude', state: 'done', worktreeId: 'repo1::/tmp/proj' },
+        { orcaSessionId: 'term-copilot-01', kind: 'terminal', agent: 'copilot', state: 'done', worktreeId: 'repo1::/tmp/proj' },
+      ],
+    },
+  })
+  setOrcaCliRunnerForTest(async (args) => {
+    calls.push(args)
+    return args[1] === 'list' ? list : JSON.stringify({ ok: true, result: {} })
+  })
+  try {
+    const w = await mountWorker(worker, { host: mockHost({ capabilities: ['workspace:read', 'agent:read'] }) })
+    assert.deepEqual(await w.request('session.fresh', { orcaSessionId: 'chat-claude-0001' }), { ok: true })
+    assert.deepEqual(calls[1], [
+      'agent', 'launch', '--agent', 'claude', '--surface', 'chat', '--worktree', 'id:repo1::/tmp/proj', '--focus', '--json',
+    ])
+    calls.length = 0
+    assert.deepEqual(await w.request('session.fresh', { orcaSessionId: 'term-copilot-01' }), {
+      ok: false,
+      error: 'worker.freshNotFound',
+    })
+    assert.deepEqual(await w.request('session.fresh', { orcaSessionId: 'x; rm -rf' }), {
+      ok: false,
+      error: 'worker.freshInvalid',
+    })
+    assert.equal(calls.some((c) => c[1] === 'launch'), false)
+    await w.deactivate()
+  } finally {
+    setOrcaCliRunnerForTest(null)
+  }
+})

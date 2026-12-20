@@ -114,11 +114,11 @@ def report(items):
     for it in items if isinstance(items, list) else []:
         agent, cwd = str(it.get("agent") or ""), str(it.get("cwd") or "")
         row = {"agent": agent, "cwd": cwd, "tokens": None, "hours": None, "stage": 0,
-               "tokenSteps": [int(x) for x in TOKEN_STEPS], "hourSteps": HOUR_STEPS}
+               "tokenSteps": [int(x) for x in TOKEN_STEPS], "hourSteps": HOUR_STEPS, "updatedAt": None}
         path = log_for(agent, cwd) if agent in ("codex", "claude") and cwd.startswith("/") else None
         if path:
             tokens, age = scan(path, agent)
-            row.update(tokens=int(tokens), hours=round(age, 2),
+            row.update(tokens=int(tokens), hours=round(age, 2), updatedAt=int(os.path.getmtime(path) * 1000),
                        stage=sum(tokens >= x for x in TOKEN_STEPS) + sum(age >= h for h in HOUR_STEPS))
         out.append(row)
     return out

@@ -134,6 +134,8 @@ export type SessionBudget = {
   stage: number
   tokenSteps: number[]
   hourSteps: number[]
+  /** Last write of the matched transcript, epoch ms; null when unknown. */
+  updatedAt?: number | null
 }
 
 export type LiveAgentState = 'working' | 'blocked' | 'waiting' | 'done'
@@ -147,9 +149,14 @@ export type LiveAgent = {
   state: LiveAgentState
   stateStartedAt: number
   sessionId: string | null
+  /** Orca's own session id (`orca agent list`); chats need it for `orca agent send`/launch actions. */
+  orcaSessionId: string | null
   taskTitle: string | null
   lastMessage: string | null
 }
+
+export type FreshChatInput = { orcaSessionId: string }
+export type FreshChatResult = { ok: true } | { ok: false; error: string }
 
 export type CrossProjectAgent = {
   repo: string

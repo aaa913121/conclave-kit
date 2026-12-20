@@ -506,6 +506,7 @@ body {
   border: 1px solid var(--line-subtle);
   background: var(--surface-2);
   color: var(--text-secondary);
+  flex-wrap: wrap;
   white-space: nowrap;
 }
 .chip.is-ok {
@@ -1012,6 +1013,30 @@ body {
 }
 
 /* Live Overview Snippets, Cross-Project Radar & Activity Feed */
+.live-budget {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.live-budget-num {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-actions {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
 .live-snippet {
   font-size: 11px;
   line-height: 1.4;
