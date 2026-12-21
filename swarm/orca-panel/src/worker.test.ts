@@ -864,7 +864,7 @@ test('session.fresh opens a new chat of the same agent in the same workspace', a
     const w = await mountWorker(worker, { host: mockHost({ capabilities: ['workspace:read', 'agent:read'] }) })
     assert.deepEqual(await w.request('session.fresh', { orcaSessionId: 'chat-claude-0001' }), { ok: true })
     assert.deepEqual(calls[1], [
-      'agent', 'launch', '--agent', 'claude', '--surface', 'chat', '--worktree', 'id:repo1::/tmp/proj', '--focus', '--json',
+      'agent', 'launch', '--agent', 'claude', '--surface', 'chat', '--worktree', 'id:repo1::/tmp/proj', '--prompt', worker.FRESH_CHAT_PROMPT, '--focus', '--json',
     ])
     calls.length = 0
     assert.deepEqual(await w.request('session.fresh', { orcaSessionId: 'term-copilot-01' }), {
